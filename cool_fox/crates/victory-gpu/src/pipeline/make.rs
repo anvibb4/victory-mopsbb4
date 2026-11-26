@@ -81,6 +81,17 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if skip_activate && named(shaders, b"CS_ScreenProbes_ActivateRays") {
         return Some("ray activation shader without BVH, left out");
     }
+    // (mopsbb4) `VICTORY_LEAVE_OUT=<name>,<name>`: compute passes whose container
+    // names one of these (a prefix such as `CS_SSS`) are left out.
+    static LEAVE_OUT: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
+    let names = LEAVE_OUT.get_or_init(|| {
+        std::env::var("VICTORY_LEAVE_OUT")
+            .map(|v| v.split(',').map(str::trim).filter(|n| !n.is_empty()).map(|n| n.as_bytes().to_vec()).collect())
+            .unwrap_or_default()
+    });
+    if names.iter().any(|n| named(shaders, n)) {
+        return Some("named by VICTORY_LEAVE_OUT, left out");
+    }
     None
 }
 
