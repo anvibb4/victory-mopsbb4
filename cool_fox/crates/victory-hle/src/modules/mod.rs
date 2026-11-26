@@ -11,6 +11,8 @@
 #[cfg(windows)]
 pub(crate) mod ds4;
 #[cfg(windows)]
+pub mod fidelityfx;
+#[cfg(windows)]
 pub mod apu;
 pub mod audio;
 pub mod d3d12x;
@@ -74,5 +76,10 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(xmem::module());
     #[cfg(windows)]
     all.push(xsystem::module());
+    // Only when asked for: the title's own upscaler runs otherwise.
+    #[cfg(windows)]
+    if fidelityfx::enabled() {
+        all.push(fidelityfx::module());
+    }
     all
 }

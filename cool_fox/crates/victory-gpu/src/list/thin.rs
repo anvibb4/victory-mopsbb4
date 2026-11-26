@@ -235,6 +235,8 @@ impl Recording {
                 let mut inner = held(&self.inner);
                 let Some(chunk) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
+                    // (from Neptune) [`caught_up`] may wait for this.
+                    self.moved.notify_all();
                     return;
                 };
                 if inner.back == 0 {
@@ -341,6 +343,23 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
             front.recording.clone()
         })
         .collect()
+}
+
+/// (from Neptune) The list of ours behind title list `this` once everything written to it
+/// so far is translated: for host work recorded outside the stream (an upscaler). `None`
+/// for a closed or never begun list.
+pub(super) fn caught_up(this: This) -> Option<This> {
+    let front = front(this);
+    if front.closed {
+        return None;
+    }
+    let recording = front.recording.clone()?;
+    front.hand_over();
+    let mut inner = held(&recording.inner);
+    while inner.scheduled || !inner.chunks.is_empty() {
+        inner = recording.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
+    }
+    (inner.back != 0).then_some(inner.back as This)
 }
 
 /// For the frame-rate line.
