@@ -9,6 +9,8 @@
 //! `xaudio2`, `xstore` stubs.
 
 #[cfg(windows)]
+pub(crate) mod ds4;
+#[cfg(windows)]
 pub mod apu;
 pub mod audio;
 pub mod d3d12x;

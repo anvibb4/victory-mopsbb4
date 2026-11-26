@@ -9023,7 +9023,20 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        static UP: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let up = UP.get_or_init(std::time::Instant::now).elapsed().as_secs();
+        let ram_gb = {
+            use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+            let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+            // SAFETY: our own process and a sized structure.
+            unsafe { K32GetProcessMemoryInfo(windows_sys::Win32::System::Threading::GetCurrentProcess(), &mut c, c.cb) };
+            c.WorkingSetSize as f64 / (1u64 << 30) as f64
+        };
+        let text = format!(
+            " | mopsbb4 | {fps:.0} fps {ms:.1} ms/frame | {draws:.0} draws/frame | ram {ram_gb:.1} GB | up {}:{:02}",
+            up / 60,
+            up % 60
+        );
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,

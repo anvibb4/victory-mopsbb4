@@ -1174,6 +1174,36 @@ mod host {
         }
     }
 
+    /// A Sony pad's state as the console's pad: cross A, circle B, square X,
+    /// triangle Y, options Menu, share View.
+    fn sony_pad(s: &crate::modules::ds4::Sony) -> PadState {
+        let pairs = [
+            (s.options, MENU),
+            (s.share, VIEW),
+            (s.cross, A),
+            (s.circle, B),
+            (s.square, X),
+            (s.triangle, Y),
+            (s.up, UP),
+            (s.down, DOWN),
+            (s.left, LEFT),
+            (s.right, RIGHT),
+            (s.l1, LEFT_SHOULDER),
+            (s.r1, RIGHT_SHOULDER),
+            (s.l3, LEFT_STICK),
+            (s.r3, RIGHT_STICK),
+        ];
+        PadState {
+            buttons: pairs.iter().filter(|p| p.0).fold(0, |all, p| all | p.1),
+            left_trigger: s.l2,
+            right_trigger: s.r2,
+            left_x: s.lx,
+            left_y: s.ly,
+            right_x: s.rx,
+            right_y: s.ry,
+        }
+    }
+
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
@@ -1184,15 +1214,28 @@ mod host {
             if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
                 return None;
             }
+            let sony = if slot == 0 { crate::modules::ds4::state().map(|s| sony_pad(&s)) } else { None };
             let mut state = XINPUT_STATE::default();
             // SAFETY: room for the state.
             if unsafe { XInputGetState(slot as u32, &mut state) } != 0 {
-                self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
-                return None;
+                if sony.is_none() {
+                    self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
+                }
+                return sony;
             }
             self.empty_until[slot] = None;
             #[allow(unused_mut)]
             let mut pad = convert(&state.Gamepad);
+            if let Some(s) = sony {
+                let far = |a: f32, b: f32| if b.abs() > a.abs() { b } else { a };
+                pad.buttons |= s.buttons;
+                pad.left_trigger = pad.left_trigger.max(s.left_trigger);
+                pad.right_trigger = pad.right_trigger.max(s.right_trigger);
+                pad.left_x = far(pad.left_x, s.left_x);
+                pad.left_y = far(pad.left_y, s.left_y);
+                pad.right_x = far(pad.right_x, s.right_x);
+                pad.right_y = far(pad.right_y, s.right_y);
+            }
             // The scripted keys (`VICTORY_KEYS`) also press the first
             // pad's buttons, by the stand-in pad's table: with a real pad
             // connected the stand-in is not there, and a title that listens
