@@ -197,6 +197,21 @@ impl Shader {
 }
 
 #[cfg(windows)]
+/// (mopsbb4) Whether `VICTORY_WAVE_LOOSE` (comma-separated 16-digit shader hashes, as
+/// the log names them) names this container.
+fn loose(container: &[u8]) -> bool {
+    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        std::env::var("VICTORY_WAVE_LOOSE")
+            .map(|v| v.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect())
+            .unwrap_or_default()
+    });
+    !list.is_empty() && {
+        let hash = blake3::hash(container).to_hex()[..16].to_owned();
+        list.iter().any(|h| *h == hash)
+    }
+}
+
 fn translate(container: &[u8]) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
@@ -206,7 +221,11 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = crate::shader_cache::host_shader(container)?;
+    let host = if loose(container) {
+        victory_shader::emit::with_loose(|| crate::shader_cache::host_shader(container))?
+    } else {
+        crate::shader_cache::host_shader(container)?
+    };
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),

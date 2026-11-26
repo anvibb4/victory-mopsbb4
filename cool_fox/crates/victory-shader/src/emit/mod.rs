@@ -392,6 +392,21 @@ pub struct UserData {
 /// with that on for every program, 8,551 pixel programs of the title that
 /// already translated came out changed (an extra evaluation in each), for
 /// the sake of 9 that did not translate.
+thread_local! {
+    /// (mopsbb4) This thread translates a shader `VICTORY_WAVE_LOOSE` names: the
+    /// approximate forms `VICTORY_WAVE_LOCAL=idiom` refuses are allowed for it.
+    static LOOSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// (mopsbb4) Runs `f` with the approximate wave forms allowed despite
+/// `VICTORY_WAVE_LOCAL=idiom` (for the shaders `VICTORY_WAVE_LOOSE` names).
+pub fn with_loose<R>(f: impl FnOnce() -> R) -> R {
+    LOOSE.with(|l| l.set(true));
+    let r = f();
+    LOOSE.with(|l| l.set(false));
+    r
+}
+
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
@@ -506,7 +521,7 @@ pub fn emit(
         // the same way last of all, each half-wave giving its own results
         // (approximate: a tile-wide result becomes two half-tile ones);
         // `VICTORY_WAVE_LOCAL=idiom` refuses those instead.
-        let strict = std::env::var_os("VICTORY_WAVE_LOCAL").is_some_and(|v| v == "idiom");
+        let strict = std::env::var_os("VICTORY_WAVE_LOCAL").is_some_and(|v| v == "idiom") && !LOOSE.with(|l| l.get());
         let idiom = |p: &ir::Program, st: &structure::Structured| match lower::wave_local(p, st) {
             Ok(()) => true,
             Err((offset, what)) => {
