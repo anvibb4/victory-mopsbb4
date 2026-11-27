@@ -326,6 +326,12 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float top = max(dot(found, LUMA) * most, 1e-6);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
+    // (from clankenjoyer/scarlet-fps 77a4df78) Only where its colour can be the
+    // light's here: memory the program never wrote is of other hues (magenta
+    // and violet patches).
+    float3 hue_was = was / max(dot(was, LUMA), 1e-6);
+    float3 hue_now = found / max(dot(found, LUMA), 1e-6);
+    was *= saturate((2.0 - length(hue_was - hue_now)) / 0.8);
     light[p] = pack(max(was, found));
 }
 #endif
