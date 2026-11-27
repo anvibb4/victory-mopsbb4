@@ -378,7 +378,15 @@ pub(crate) fn sampler_table() -> bool {
 
 /// Sampler slots kept after the title's in every sampler heap, for the
 /// tables of [`sampler_table`].
-pub(crate) const SAMPLER_TAIL: u32 = 256;
+/// (mopsbb4) `VICTORY_SAMPLER_TAIL` slots (default 1024; 256 in Kemerd's): with 256 the
+/// title's 1,900 stages with immediate samplers filled the tail and half stayed static.
+#[allow(non_snake_case)]
+pub(crate) fn SAMPLER_TAIL() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_SAMPLER_TAIL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024).clamp(16, 2048)
+    })
+}
 
 /// How many slots a sampler heap of the host gets past the title's: none
 /// unless the sampler tables are on. Read by `HostHeap::new` when it makes
@@ -386,7 +394,7 @@ pub(crate) const SAMPLER_TAIL: u32 = 256;
 /// tables have no room before it is made).
 #[allow(dead_code)]
 pub(crate) fn sampler_tail() -> u32 {
-    if sampler_table() { SAMPLER_TAIL } else { 0 }
+    if sampler_table() { SAMPLER_TAIL() } else { 0 }
 }
 
 /// A sampler description in words, to tell two apart (floats by their bits).
@@ -498,13 +506,13 @@ impl SamplerBlocks {
     /// before for the same descriptions, else a new one. None for none or
     /// too many descriptions, or when the tail is full.
     fn block(&mut self, descs: &[D3D12_SAMPLER_DESC]) -> Option<u32> {
-        let n = u32::try_from(descs.len()).ok().filter(|&n| n > 0 && n <= SAMPLER_TAIL)?;
+        let n = u32::try_from(descs.len()).ok().filter(|&n| n > 0 && n <= SAMPLER_TAIL())?;
         let keys: Vec<SamplerKey> = descs.iter().map(sampler_key).collect();
         if let Some(b) = self.list.iter().find(|b| b.keys == keys) {
             return Some(b.offset);
         }
         let offset = self.used;
-        if offset + n > SAMPLER_TAIL {
+        if offset + n > SAMPLER_TAIL() {
             return None;
         }
         self.used += n;
@@ -539,7 +547,7 @@ pub(crate) fn table_heap() -> Option<&'static ID3D12DescriptorHeap> {
         let heap: ID3D12DescriptorHeap = unsafe {
             host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
-                NumDescriptors: SAMPLER_TAIL,
+                NumDescriptors: SAMPLER_TAIL(),
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 NodeMask: 0,
             })
@@ -559,7 +567,7 @@ pub(crate) fn table_heap() -> Option<&'static ID3D12DescriptorHeap> {
         unsafe {
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart();
-            for i in 0..SAMPLER_TAIL as usize {
+            for i in 0..SAMPLER_TAIL() as usize {
                 host.device.CreateSampler(&desc, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + i * step });
             }
         }
@@ -600,7 +608,7 @@ impl SamplerTail {
                 heap.GetGPUDescriptorHandleForHeapStart().ptr,
             )
         };
-        let slots = count.checked_sub(first)?.min(SAMPLER_TAIL);
+        let slots = count.checked_sub(first)?.min(SAMPLER_TAIL());
         if slots == 0 || step == 0 {
             return None;
         }

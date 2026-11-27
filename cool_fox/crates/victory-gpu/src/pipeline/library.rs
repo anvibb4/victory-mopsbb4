@@ -279,6 +279,9 @@ impl Drop for StaticSamplers {
     }
 }
 
+/// Pipelines made because they kept static samplers (`VICTORY_SAMPLERS_MADE`).
+static MADE_STATIC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn samplers_made() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLERS_MADE").is_some_and(|v| v == "1"))
@@ -547,6 +550,9 @@ pub(crate) fn pipeline(
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     let wide = HSTRING::from(name);
+    if STATIC_SAMPLERS.get() && samplers_made() {
+        MADE_STATIC.fetch_add(1, Ordering::Relaxed);
+    }
     let Some(library) = library().filter(|_| !(STATIC_SAMPLERS.get() && samplers_made())) else {
         MADE.fetch_add(1, Ordering::Relaxed);
         return create();
@@ -671,6 +677,8 @@ pub(crate) fn save(now: bool) {
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
+            made_for_static_samplers = MADE_STATIC.load(Ordering::Relaxed),
+            sampler_tables = ?super::host::sampler_stats(),
             "host pipeline library saved"
         ),
         Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
