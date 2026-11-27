@@ -4132,8 +4132,8 @@ impl Host {
             return Some(prelude);
         }
         // SAFETY: plain object creation.
-        let made: windows::core::Result<Prelude> = unsafe {
-            (|| {
+        let make = || -> windows::core::Result<Prelude> {
+            unsafe {
                 let allocator: ID3D12CommandAllocator =
                     self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
                 let list: ID3D12GraphicsCommandList =
@@ -4141,8 +4141,16 @@ impl Host {
                         .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
                 list.Close()?;
                 Ok((allocator, list))
-            })()
+            }
         };
+        let mut made = make();
+        // (mopsbb4, as upstream 988c9de does for a list's close) Out of memory:
+        // free idle preludes and host lists and try once more, instead of
+        // ending the run ("no host list for a state prelude" in the city).
+        if matches!(&made, Err(e) if e.code() == E_OUTOFMEMORY) {
+            sweep();
+            made = make();
+        }
         LISTS[1].fetch_add(1, Ordering::Relaxed);
         match made {
             Ok(prelude) => Some(prelude),
