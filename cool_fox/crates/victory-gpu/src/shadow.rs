@@ -5236,6 +5236,23 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
+/// (mopsbb4) `VICTORY_WINDOW_SHARE=1`: on a fine grid, an ask that names its
+/// window by the ask alone ([`find`]: descriptor slots) takes a window that
+/// is there already and holds its range, as [`find_any`]'s asks do, and the
+/// choice is kept ([`SHARED_NAMES`]), so that every later [`find`] of the
+/// same ask finds the same window while it lives. Without it each such ask
+/// made a window of its own over memory other windows held already: in the
+/// city 4.9 GB of windows lay over 2.7 GB of title memory, and the memory
+/// the PC shares with the card ran out.
+fn window_share() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_SHARE").is_some_and(|v| v == "1"))
+}
+
+/// (mopsbb4) For [`window_share`]: the window an ask's own name was given,
+/// by that name.
+static SHARED_NAMES: std::sync::RwLock<BTreeMap<(u64, u64), (u64, u64)>> = std::sync::RwLock::new(BTreeMap::new());
+
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
@@ -5256,6 +5273,13 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
         }
     };
+    // (mopsbb4) A named ask whose name was given a shared window before.
+    let share = window_share() && fine() && !any && !unsized_ask;
+    let named = if share {
+        SHARED_NAMES.read().unwrap_or_else(|e| e.into_inner()).get(&named).copied().unwrap_or(named)
+    } else {
+        named
+    };
     // The window is there already (nearly always): readers share the lock.
     if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
@@ -5265,7 +5289,24 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         }
     }
     let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-    let (start, len) = if unsized_ask && tails() {
+    let (start, len) = if share {
+        // The ask's own window, else one that holds its range (as for
+        // `find_any`), remembered under the ask's name.
+        let own = window_of(address, end, window());
+        let key = if map.contains_key(&own) {
+            own
+        } else {
+            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+            holder(there, address, end).unwrap_or(own)
+        };
+        let mut names = SHARED_NAMES.write().unwrap_or_else(|e| e.into_inner());
+        if key == own {
+            names.remove(&own);
+        } else {
+            names.insert(own, key);
+        }
+        key
+    } else if unsized_ask && tails() {
         let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
         longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
     } else if any && fine() && !unsized_ask {
