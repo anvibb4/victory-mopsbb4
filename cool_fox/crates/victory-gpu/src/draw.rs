@@ -145,6 +145,18 @@ const DEPTH_WRITE: u32 = 0x10;
 const DEPTH_READ: u32 = 0x20;
 const SHADER_RESOURCE: u32 = 0x40 | 0x80;
 
+/// (mopsbb4) Render targets shaders pick by index (the phone's screen), kept
+/// readable before draws that do not render to them.
+#[cfg(windows)]
+static PICKED_TARGETS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// (mopsbb4) `VICTORY_PICKED_TARGETS=1` turns [`PICKED_TARGETS`] on (off: did not light the phone's screen).
+#[cfg(windows)]
+fn picked_targets_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PICKED_TARGETS").is_some_and(|v| v == "1"))
+}
+
 thread_local! {
     /// While a draw is prepared (`State::bind`, then its targets' states):
     /// the depth target the draw only tests (0: none, or one it writes),
@@ -414,6 +426,8 @@ pub(crate) struct State {
     index: IndexView,
     /// Bound render target and depth resources, for their host states.
     targets: Vec<usize>,
+    /// (mopsbb4) The targets the previous draw rendered to ([`PICKED_TARGETS`]).
+    last_targets: Vec<usize>,
     depth: usize,
     /// The host state the bound depth view needs ([`depth_state`]).
     depth_state: u32,
@@ -1526,6 +1540,20 @@ impl State {
         const RENDER_TARGET: u32 = 0x4;
         for &t in &self.targets {
             crate::list::ensure_state(list, t as This, RENDER_TARGET);
+        }
+        // (mopsbb4) Render targets shaders pick by index (the phone's screen):
+        // readable before every draw that does not render to them. The pass
+        // over picked slots skips them as host-owned, so nothing moved them
+        // out of the render target state and the card read nothing.
+        if picked_targets_on() && self.last_targets != self.targets {
+            let picked = PICKED_TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+            for &t in &self.last_targets {
+                if !self.targets.contains(&t) && self.depth != t && picked.contains(&t) && crate::resource::is_texture(t as This) {
+                    crate::list::ensure_state(list, t as This, SHADER_RESOURCE);
+                }
+            }
+            drop(picked);
+            self.last_targets.clone_from(&self.targets);
         }
         if self.depth != 0 {
             // A depth texture shaders also write: what they wrote, first.
@@ -2770,6 +2798,24 @@ impl State {
                 && crate::resource::buffer_bytes(object as This).is_none()
                 && !crate::resource::title_fills(object as This)
             {
+                // (mopsbb4) A render target (not depth) picked by index: kept readable ([`PICKED_TARGETS`]).
+                if picked_targets_on()
+                    && crate::resource::trace_facts(object as This).is_some_and(|f| f.3 & 0x3 == 0x1)
+                {
+                    let mut picked = PICKED_TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+                    if !picked.contains(&(object as usize)) && picked.len() < 1024 {
+                        picked.push(object as usize);
+                        tracing::info!(slot = index, texture = object as usize, kind = ?crate::resource::texture_kind(object as This), "a render target picked by index is kept readable");
+                    }
+                }
+                if crate::resource::traced_size().is_some_and(|(w, h)| crate::resource::texture_kind(object as This).is_some_and(|k| k.0 == w && k.1 == h)) {
+                    static SEEN_OWN: std::sync::Mutex<Vec<(usize, u32)>> = std::sync::Mutex::new(Vec::new());
+                    let mut seen = SEEN_OWN.lock().unwrap_or_else(|e| e.into_inner());
+                    if !seen.contains(&(object as usize, index)) && seen.len() < 100 {
+                        seen.push((object as usize, index));
+                        tracing::info!(slot = index, texture = object as usize, kind = ?crate::resource::texture_kind(object as This), "TRACE host-owned texture picked by index");
+                    }
+                }
                 host.texture_slot_done(index, write, None);
                 continue;
             }
@@ -2865,6 +2911,21 @@ impl State {
                 }
             };
             let texture = crate::resource::host_resource(resource);
+            static ADDR: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+            let _ = &ADDR;
+            let near = crate::resource::traced_size().is_some() && crate::resource::trace_facts(resource).is_some_and(|f| {
+                crate::resource::TRACED_TARGETS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&a| f.0 >= a.saturating_sub(4 << 20) && f.0 < a + (8 << 20))
+            });
+            if near
+                || crate::resource::traced_size().is_some_and(|(w, h)| crate::resource::texture_kind(resource).is_some_and(|k| k.0 == w && k.1 == h))
+            {
+                static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                if !seen.contains(&(resource as usize)) && seen.len() < 200 {
+                    seen.push(resource as usize);
+                    tracing::info!(slot = index, texture = resource as usize, kind = ?crate::resource::texture_kind(resource), facts = ?crate::resource::trace_facts(resource), placed_view = placed.is_some(), alias = ?crate::resource::alias_of(resource).map(|a| a as usize), title_written = texture.is_some_and(crate::texture::title_written), "TRACE texture picked by index");
+                }
+            }
             if crate::residency::upload_refused() {
                 served = false;
                 break;

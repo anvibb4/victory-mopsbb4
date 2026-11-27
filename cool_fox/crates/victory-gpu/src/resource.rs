@@ -2778,6 +2778,12 @@ fn hand_out_resource(
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(resource.data() as u64, at);
         }
+        if traced_size().is_some_and(|(w, h)| desc.width == w && desc.height == h) {
+            tracing::info!(texture = at, address = resource.data() as u64, format = desc.format, levels = desc.mip_levels, flags = desc.flags, fills = fills(&desc), "TRACE texture made");
+            if !fills(&desc) {
+                TRACED_TARGETS.lock().unwrap_or_else(|e| e.into_inner()).push(resource.data() as u64);
+            }
+        }
         if !lazy() {
             let _ = hosted(at as This, true);
         }
@@ -3033,6 +3039,32 @@ pub(crate) fn placed_filler_twins() -> u64 {
 /// Width, height and format of texture `this` (`None` for a buffer), for
 /// `crate::texback`'s kinds.
 #[cfg(windows)]
+/// (mopsbb4) Addresses of traced render targets.
+#[cfg(windows)]
+pub(crate) static TRACED_TARGETS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+/// (mopsbb4) `VICTORY_TRACE_TEXTURE=<w>x<h>`: the size whose textures are traced.
+#[cfg(windows)]
+pub(crate) fn traced_size() -> Option<(u64, u32)> {
+    static SIZE: std::sync::OnceLock<Option<(u64, u32)>> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| {
+        let v = std::env::var("VICTORY_TRACE_TEXTURE").ok()?;
+        let (w, h) = v.trim().split_once('x')?;
+        Some((w.parse().ok()?, h.parse().ok()?))
+    })
+}
+
+/// (mopsbb4) For the trace: texture `this`'s title address, format, levels, flags, placed.
+#[cfg(windows)]
+pub(crate) fn trace_facts(this: This) -> Option<(u64, u32, u16, u32, bool)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this.is_null() || !textures().contains(&(this as usize)) {
+        return None;
+    }
+    let r = resource(this);
+    Some((r.data() as u64, r.desc.format, r.desc.mip_levels as u16, r.desc.flags, r.host.placed.load(Relaxed)))
+}
+
 pub(crate) fn texture_kind(this: This) -> Option<(u64, u32, u32)> {
     if this.is_null() {
         return None;
