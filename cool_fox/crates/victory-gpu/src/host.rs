@@ -9618,7 +9618,13 @@ impl Host {
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
-                tracing::warn!(error = %e, size, "no shared buffer");
+                // (mopsbb4) Once memory runs out this fails thousands of times a
+                // frame; millions of log lines then cost the frame rate too.
+                static FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = FAILED.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 20 || n.is_multiple_of(10_000) {
+                    tracing::warn!(error = %e, size, so_far = n, "no shared buffer");
+                }
                 None
             }
         }
