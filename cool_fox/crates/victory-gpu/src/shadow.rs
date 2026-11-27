@@ -102,6 +102,9 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// (mopsbb4, `VICTORY_WINDOW_CELLS`) The 4 MiB cell heap the window's
+    /// CPU side is placed in, shared with the cell's other windows.
+    cell: Option<Arc<CellHeap>>,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -2994,6 +2997,7 @@ impl Shadow {
             changes_only: Default::default(),
             mapped: false,
             place: None,
+            cell: None,
         }
     }
 
@@ -5233,6 +5237,117 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     Some(shadow)
 }
 
+/// (mopsbb4) `VICTORY_WINDOW_CELLS=1`: the CPU side of a window that lies in
+/// one 4 MiB cell is a buffer placed in a heap of that cell, at the
+/// window's offset in it, so the cell's windows (a fine grid, tails, asks
+/// of other lengths) share their bytes instead of each copying them: in
+/// the city 4.9 GB of windows lay over 2.7 GB of title memory, and the
+/// memory the PC shares with the card ran out. Each window stays a buffer
+/// of its own that begins at its start, so nothing else changes. They
+/// alias: the bytes are title memory's, the same for each, and shaders do
+/// not write windows (run 91), so a refresh of one is right for all.
+fn cells() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_CELLS").is_some_and(|v| v == "1"))
+}
+
+/// A cell's heap: write-back pages of the PC's memory the card reads.
+pub(crate) struct CellHeap {
+    heap: windows::Win32::Graphics::Direct3D12::ID3D12Heap,
+    start: u64,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for CellHeap {}
+// SAFETY: as above.
+unsafe impl Sync for CellHeap {}
+
+impl Drop for CellHeap {
+    fn drop(&mut self) {
+        CELL_STATS[1].fetch_sub(1, Ordering::Relaxed);
+        let mut cells = CELLS.lock().unwrap_or_else(|e| e.into_inner());
+        if cells.get(&self.start).is_some_and(|w| w.strong_count() == 0) {
+            cells.remove(&self.start);
+        }
+    }
+}
+
+/// The cell heaps alive, by their cell's start.
+static CELLS: Mutex<BTreeMap<u64, std::sync::Weak<CellHeap>>> = Mutex::new(BTreeMap::new());
+
+/// Cell heaps made in all, alive now; windows placed in one.
+pub(crate) static CELL_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// A buffer of `len` bytes for the window at `start`, placed in its cell's
+/// heap and mapped, with the heap; none for a window over more than one
+/// cell, or when the heap or the buffer cannot be made (the caller makes
+/// a buffer of its own then).
+fn cell_buffer(start: u64, len: u64) -> Option<(ID3D12Resource, *mut u8, Arc<CellHeap>)> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    let cell = start & !(WINDOW - 1);
+    let offset = start - cell;
+    if offset % (64 << 10) != 0 || offset + len > WINDOW {
+        return None;
+    }
+    let host = host()?;
+    let heap = {
+        let mut cells = CELLS.lock().unwrap_or_else(|e| e.into_inner());
+        match cells.get(&cell).and_then(std::sync::Weak::upgrade) {
+            Some(heap) => heap,
+            None => {
+                let desc = D3D12_HEAP_DESC {
+                    SizeInBytes: WINDOW,
+                    Properties: D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_CUSTOM,
+                        CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                        MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                        ..Default::default()
+                    },
+                    Alignment: 64 << 10,
+                    Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                };
+                let mut heap: Option<ID3D12Heap> = None;
+                // SAFETY: plain heap creation.
+                if let Err(e) = unsafe { host.device.CreateHeap(&desc, &mut heap) } {
+                    tracing::warn!(error = %e, "no cell heap for windows; windows get buffers of their own");
+                    return None;
+                }
+                let heap = Arc::new(CellHeap { heap: heap?, start: cell });
+                CELL_STATS[0].fetch_add(1, Ordering::Relaxed);
+                CELL_STATS[1].fetch_add(1, Ordering::Relaxed);
+                cells.insert(cell, Arc::downgrade(&heap));
+                heap
+            }
+        }
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: len.max(1),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut buffer: Option<ID3D12Resource> = None;
+    let mut data = std::ptr::null_mut();
+    // SAFETY: a buffer placed in a live heap, inside it, and mapped.
+    let made = unsafe {
+        host.device
+            .CreatePlacedResource(&heap.heap, offset, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
+            .and_then(|()| buffer.as_ref().ok_or_else(windows::core::Error::empty)?.Map(0, None, Some(&mut data)))
+    };
+    if let Err(e) = made {
+        tracing::warn!(error = %e, "a window could not be placed in its cell heap; it gets a buffer of its own");
+        return None;
+    }
+    CELL_STATS[2].fetch_add(1, Ordering::Relaxed);
+    Some((buffer?, data.cast(), heap))
+}
+
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
@@ -5343,7 +5458,13 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         map.insert((start, len), shadow.clone());
         return Some(shadow);
     }
-    let (buffer, data) = host()?.shared_buffer(len)?;
+    let (buffer, data, cell) = match cells().then(|| cell_buffer(start, len)).flatten() {
+        Some((buffer, data, cell)) => (buffer, data, Some(cell)),
+        None => {
+            let (buffer, data) = host()?.shared_buffer(len)?;
+            (buffer, data, None)
+        }
+    };
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // With room for windows on the card (`window_card_most`): shaders get a
     // buffer there, and the one just made is the CPU's side.
@@ -5372,6 +5493,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.card = card;
+    shadow.cell = cell;
     let shadow = Arc::new(shadow);
     if shadow.card.is_some() {
         CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
