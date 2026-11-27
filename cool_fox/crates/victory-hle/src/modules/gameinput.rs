@@ -1214,7 +1214,14 @@ mod host {
             if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
                 return None;
             }
+            // (mopsbb4) While another window has focus the pads stay connected
+            // but read as untouched: a keyboard in gamepad mode (an XInput
+            // device) typing in another window opened the title's menus and
+            // map. `VICTORY_PAD_FOCUS=0`: pads are read whatever has focus.
+            let quiet = pads_need_focus() && !focused();
+            let neutral = || convert(&XINPUT_GAMEPAD::default());
             let sony = if slot == 0 { crate::modules::ds4::state().map(|s| sony_pad(&s)) } else { None };
+            let sony = if quiet { sony.map(|_| neutral()) } else { sony };
             let mut state = XINPUT_STATE::default();
             // SAFETY: room for the state.
             if unsafe { XInputGetState(slot as u32, &mut state) } != 0 {
@@ -1225,8 +1232,8 @@ mod host {
             }
             self.empty_until[slot] = None;
             #[allow(unused_mut)]
-            let mut pad = convert(&state.Gamepad);
-            if let Some(s) = sony {
+            let mut pad = if quiet { neutral() } else { convert(&state.Gamepad) };
+            if let Some(s) = sony.filter(|_| !quiet) {
                 let far = |a: f32, b: f32| if b.abs() > a.abs() { b } else { a };
                 pad.buttons |= s.buttons;
                 pad.left_trigger = pad.left_trigger.max(s.left_trigger);
@@ -1323,6 +1330,13 @@ mod host {
             .filter(|&&(from, to, _)| (from..to).contains(&now))
             .map(|&(_, _, vk)| vk)
             .collect()
+    }
+
+    /// (mopsbb4) Whether pads are read only while one of our windows has
+    /// focus (`VICTORY_PAD_FOCUS=0`: always, as before).
+    fn pads_need_focus() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_PAD_FOCUS").is_none_or(|v| v != "0"))
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
