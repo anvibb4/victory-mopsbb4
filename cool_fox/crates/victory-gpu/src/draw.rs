@@ -470,6 +470,10 @@ pub(crate) struct State {
     host_roots: [usize; 2],
     host_heaps: [usize; 2],
     host_heaps_set: bool,
+    /// (Kemerd) The tail of the bound sampler heap for the sampler tables, and how
+    /// many blocks were written there as far as this list knows.
+    sampler_tail: Option<crate::pipeline::host::SamplerTail>,
+    sampler_seen: usize,
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
@@ -1606,6 +1610,7 @@ impl State {
         if !self.host_heaps_set || self.host_heaps != self.heaps {
             let mut view_heap: Option<ID3D12DescriptorHeap> = None;
             let mut sampler_heap: Option<ID3D12DescriptorHeap> = None;
+            let mut tail_from = 0u32;
             for &h in &self.heaps {
                 if h == 0 {
                     continue;
@@ -1614,6 +1619,7 @@ impl State {
                 if let Some(host_heap) = title_heap.host() {
                     if title_heap.samplers() {
                         sampler_heap = Some(host_heap.heap.clone());
+                        tail_from = host_heap.count();
                     } else {
                         view_heap = Some(host_heap.heap.clone());
                     }
@@ -1622,9 +1628,18 @@ impl State {
             if view_heap.is_none() {
                 view_heap = crate::host::host().and_then(|h| h.fallback_view_heap().cloned());
             }
+            if sampler_heap.is_none() && crate::pipeline::host::sampler_table() {
+                // (Kemerd) Our own long heap, so that the tables have a place.
+                sampler_heap = crate::pipeline::host::table_heap().cloned();
+            }
             if sampler_heap.is_none() {
                 sampler_heap = crate::host::host().and_then(|h| h.fallback_sampler_heap().cloned());
             }
+            self.sampler_tail = sampler_heap
+                .as_ref()
+                .filter(|_| crate::pipeline::host::sampler_table())
+                .and_then(|h| crate::pipeline::host::SamplerTail::new(h, tail_from));
+            self.sampler_seen = 0;
             let mut heaps: Vec<Option<ID3D12DescriptorHeap>> = Vec::with_capacity(2);
             if let Some(h) = view_heap {
                 list.keep(&h);
@@ -1681,6 +1696,9 @@ impl State {
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
+                return false;
+            }
+            if !self.sampler_table(list, stage, compute) {
                 return false;
             }
             if stage.shader.ambient.is_some() {
@@ -3692,6 +3710,37 @@ impl State {
     /// once: its constant data is copied at submission either way, and the
     /// big tables the world binds would otherwise take hundreds of slots per
     /// draw, wrapping the dynamic slots onto lists not yet submitted.
+    /// (Ported from Kemerd/VIctory-NVIDIA-RT) Binds the table of a stage's immediate
+    /// samplers (`VICTORY_PIPELINE_SAMPLER_TABLE`): the blocks not yet written into
+    /// the bound sampler heap are written, once per heap, and the table
+    /// parameter points at the stage's block in its tail. True if the stage
+    /// has none. False, counted, if the heap has no room for the block: the
+    /// draw is dropped, never drawn through other samplers.
+    fn sampler_table(&mut self, list: &HostList, stage: &crate::pipeline::host::Stage, compute: bool) -> bool {
+        let Some((param, offset, n)) = stage.samplers else { return true };
+        let handle = self.sampler_tail.as_ref().and_then(|tail| {
+            if self.sampler_seen < crate::pipeline::host::sampler_blocks() {
+                self.sampler_seen = tail.fill();
+            }
+            tail.handle(offset, n)
+        });
+        let Some(handle) = handle else {
+            crate::pipeline::host::sampler_refused();
+            once!("a draw whose sampler table has no room in the sampler heap bound is dropped");
+            return false;
+        };
+        // SAFETY: an open list; the block is in the tail of the bound sampler
+        // heap, written above.
+        unsafe {
+            if compute {
+                list.list.SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: handle });
+            } else {
+                list.list.SetGraphicsRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: handle });
+            }
+        }
+        true
+    }
+
     pub(crate) fn tables(
         &mut self,
         list: &HostList,
