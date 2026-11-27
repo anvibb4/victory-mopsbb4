@@ -174,6 +174,11 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
 /// of them (31 GB) went after 5 s with 7 GB of the card free, and 24,700
 /// (12 GB) had to be made and uploaded again.
 /// `VICTORY_TEXTURE_KEEP=0`: 5 s there too, as before.
+fn vram_early() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VRAM_EARLY").is_some_and(|v| v == "1"))
+}
+
 pub(crate) fn vram_idle_ms(video_memory: Option<[u64; 4]>) -> u64 {
     static KEEP: OnceLock<bool> = OnceLock::new();
     let keep = *KEEP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_KEEP").is_none_or(|v| v != "0"));
@@ -193,13 +198,17 @@ fn vram_idle_for(video_memory: Option<[u64; 4]>, keep: bool) -> u64 {
         return NORMAL_MS;
     }
     let used_pct = (u128::from(used) * 100) / u128::from(budget);
-    if used_pct >= 85 {
+    // (mopsbb4, after WASDeKeys/VIctory-NVIDIA a3c7ea15) Idle textures go well
+    // before the card fills, so Windows does not page its memory into shared
+    // memory (1-2.5 s freezes in new areas). `VICTORY_VRAM_EARLY=1` turns it on (off: 116 ms against 88 here, textures made again).
+    let early = vram_early();
+    if used_pct >= if early { 70 } else { 85 } {
         HIGH_MS
-    } else if used_pct >= 75 {
+    } else if used_pct >= if early { 60 } else { 75 } {
         MODERATE_MS
     } else if !keep {
         NORMAL_MS
-    } else if used_pct >= 68 {
+    } else if used_pct >= if early { 55 } else { 68 } {
         LONG_MS
     } else {
         KEPT_MS
