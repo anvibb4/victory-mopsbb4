@@ -255,6 +255,33 @@ static CALLS: Mutex<Vec<(u32, &'static str, String, u64)>> = Mutex::new(Vec::new
 thread_local! {
     /// The pipeline this thread is making (its shaders), for [`CALLS`].
     static LABEL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// (From Op-lite/victory-scarlett) Whether the pipeline this thread makes
+    /// has static samplers ([`with_static_samplers`]).
+    static STATIC_SAMPLERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// (From Op-lite/victory-scarlett, Fox T, port of foxhound 7fa0e95) The pipelines this
+/// thread makes while the guard lives have static samplers. With `VICTORY_SAMPLERS_MADE=1`
+/// they are made every run, never loaded from or stored in the library: the driver keeps
+/// static samplers in a table of its own and compiles their places in that table into the
+/// pipeline, so a pipeline loaded from another run's library can read through other
+/// samplers (wrong light or faces in some runs only).
+pub(crate) fn with_static_samplers(samplers: bool) -> StaticSamplers {
+    StaticSamplers(STATIC_SAMPLERS.replace(samplers))
+}
+
+/// See [`with_static_samplers`]; the setting before it comes back on drop.
+pub(crate) struct StaticSamplers(bool);
+
+impl Drop for StaticSamplers {
+    fn drop(&mut self) {
+        STATIC_SAMPLERS.set(self.0);
+    }
+}
+
+fn samplers_made() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLERS_MADE").is_some_and(|v| v == "1"))
 }
 
 /// Names the pipeline this thread makes next.
@@ -520,7 +547,7 @@ pub(crate) fn pipeline(
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     let wide = HSTRING::from(name);
-    let Some(library) = library() else {
+    let Some(library) = library().filter(|_| !(STATIC_SAMPLERS.get() && samplers_made())) else {
         MADE.fetch_add(1, Ordering::Relaxed);
         return create();
     };
