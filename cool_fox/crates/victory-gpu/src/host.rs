@@ -826,6 +826,20 @@ impl PreludeSlot {
     {
         self.inner.get_or_init(|| f()).as_ref()
     }
+
+    /// (mopsbb4, after upstream f3ca1ad) Gives the prelude back to
+    /// [`PRELUDE_IDLE`] (or lets it go when that is full) and empties the slot,
+    /// so a pooled host list does not keep ~5 MB of commit; a later use makes
+    /// or reuses one again.
+    fn release(&mut self) {
+        let old = std::mem::replace(&mut self.inner, OnceLock::new());
+        if let Some(prelude) = old.into_inner().flatten() {
+            let mut idle = PRELUDE_IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            if idle.len() < max_preludes() {
+                idle.push(prelude);
+            }
+        }
+    }
 }
 
 impl Drop for PreludeSlot {
@@ -6392,6 +6406,12 @@ impl HostList {
 
     /// Only after the list's last submission finished (every one is waited
     /// for).
+    /// (mopsbb4) Lets the list's prelude go back to the idle pool when the list
+    /// itself is pooled (`crate::list::recycle`).
+    pub(crate) fn release_prelude(&mut self) {
+        self.prelude.release();
+    }
+
     pub(crate) fn reset(&self) {
         self.changed_something();
         #[cfg(feature = "diagnostics")]
