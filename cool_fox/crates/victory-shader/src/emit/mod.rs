@@ -486,6 +486,18 @@ pub fn emit(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+    emit_with_paired(c, native, p, st, io, res, paired_compute_enabled())
+}
+
+fn emit_with_paired(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    allow_paired: bool,
+) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     let original = emit_program(c, native, p, st, io, res);
@@ -504,6 +516,16 @@ pub fn emit(
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
     if stuck && native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 {
         let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+        // (From VIctoryUnified) The exact paired form first: the forms below that translate
+        // by each host wave on its own are APPROXIMATE for a program that uses a whole console
+        // wave's result (a tile's sum or maximum), and their wrong values showed as banding.
+        if allow_paired {
+            match emit_paired(c, native, p, st) {
+                Ok((shader, Some(32))) => return Ok(shader),
+                Err(e) if why => eprintln!("WAVE64-RETRY paired lanes: {e}"),
+                _ => {}
+            }
+        }
         let report = |what: &str, r: &Result<(HostShader, Option<u32>), ShaderError>| {
             if why {
                 match r {
@@ -706,6 +728,28 @@ pub fn emit(
         }
         other => other,
     };
+    // (Ported from stellarr-studio/kelvaroq 0052-wave64, after XCL 3ecf4cf) A console wave64
+    // compute program that still needs 64 lanes on a host of 32, or whose cross-lane code
+    // sits where not every lane runs: once more with each host lane carrying two console
+    // lanes (`bitcode::paired`), so that wave operations see the whole console wave and the
+    // program is translated exactly instead of approximately or not at all.
+    let needs_pair = matches!(original, Ok((_, Some(64))))
+        || matches!(&original, Err(ShaderError::Unsupported { what, .. })
+            if lower::needs_every_lane(what) || *what == "a lane permute across two host waves");
+    if needs_pair
+        && lower::host_max_wave() == 32
+        && native.stage == HwStage::Cs
+        && native.wave64
+        && allow_paired
+    {
+        match emit_paired(c, native, p, st) {
+            Ok((shader, Some(32))) => return Ok(shader),
+            Err(e) if std::env::var_os("VICTORY_WAVE_WHY").is_some() => {
+                eprintln!("paired wave64 compute unavailable: {e}");
+            }
+            _ => {}
+        }
+    }
     let supported = |(shader, wave): (HostShader, Option<u32>)| {
         if wave == Some(64) && lower::host_max_wave() == 32 {
             Err(ShaderError::Unsupported {
@@ -3099,4 +3143,54 @@ mod barycentric_tests {
         let words = [0xC812_0000, e0, e1, S_ENDPGM];
         assert!(pixel(&words, PERSP_CENTER).is_err());
     }
+}
+
+/// Whether console wave64 compute programs that need 64 lanes take the paired form
+/// (`VICTORY_WAVE64_PAIRED=1`; off by default). Part of the shader cache key.
+pub fn paired_compute_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("VICTORY_WAVE64_PAIRED").is_some_and(|v| v == "1"))
+}
+
+fn emit_paired(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    if paired_excluded(c) {
+        return Err(ShaderError::Unsupported { offset: 0, what: "paired form excluded by name (VICTORY_PAIRED_EXCLUDE)" });
+    }
+    let wide = st.wave_any.iter().enumerate().filter_map(|(b, kind)| kind.map(|_| b)).collect();
+    let st = structure::structure_wide(p, &wide)?;
+    for (b, exit) in st.exits.iter().enumerate() {
+        if let structure::LaneExit::Branch { when, .. } = *exit
+            && !wide.contains(&b)
+            && st.bools.support(when).iter().any(|a| !matches!(a, structure::Atom::Uniform(_)))
+        {
+            return Err(ShaderError::Unsupported { offset: 0, what: "a branch without a whole-wave decision" });
+        }
+    }
+    let io = io::raise(p, native)?;
+    let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+    lower::with_paired(|| emit_program(c, native, p, &st, &io, &res))
+}
+
+/// Diagnostics: `VICTORY_PAIRED_EXCLUDE=<name>,<name>`: programs whose container holds one of
+/// these names (`CS_TransmissionVolumetrics`) do not take the paired form. Part of the shader
+/// cache key.
+fn paired_excluded(c: &Container) -> bool {
+    static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let names = NAMES.get_or_init(|| {
+        std::env::var("VICTORY_PAIRED_EXCLUDE")
+            .unwrap_or_default()
+            .split(',')
+            .map(|n| n.trim().to_owned())
+            .filter(|n| !n.is_empty())
+            .collect()
+    });
+    !names.is_empty()
+        && c.parts.iter().any(|part| {
+            names.iter().any(|n| part.data.windows(n.len()).any(|w| w == n.as_bytes()))
+        })
 }
