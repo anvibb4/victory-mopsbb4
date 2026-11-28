@@ -397,6 +397,25 @@ fn dump_extra(d: &GraphicsDesc) {
         }
     }
     tracing::warn!("(mopsbb4) a description with an extra stage: {text}");
+    // (mopsbb4) The extra stage's code as text, for the first two: which
+    // hardware stage it was built for (NGG export and message forms).
+    if N.load(Ordering::Relaxed) <= 2 {
+        let (at, len) = (d.rest[0], d.rest[1] as usize);
+        if at >= 0x10000 && len > 0 && len <= 1 << 20 {
+            let mut code = vec![0u8; len];
+            if crate::host::read_there(at as *const u8, &mut code) == len {
+                match victory_shader::gfx10::decode(&code) {
+                    Ok(insts) => {
+                        let text: Vec<String> = insts.iter().take(600).map(|i| i.text(true)).collect();
+                        tracing::warn!("(mopsbb4) extra stage code:
+{}", text.join("
+"));
+                    }
+                    Err(e) => tracing::warn!("(mopsbb4) extra stage code does not decode: {e}"),
+                }
+            }
+        }
+    }
 }
 
 /// The containers of the stages `d` describes, vertex first, and the

@@ -347,6 +347,9 @@ extern "system" fn ffxDispatch(context: *mut *mut c_void, desc: *mut u8) -> u32 
             return unsafe { (api.dispatch)(context, desc) };
         }
     };
+    if ty == DISPATCH_UPSCALE {
+        upscale_params(desc);
+    }
     // SAFETY: the command list's word of a dispatch description.
     let list = unsafe { desc.add(COMMAND_LIST).cast::<usize>().read_unaligned() };
     let mut code = ERROR;
@@ -372,6 +375,9 @@ extern "system" fn ffxDispatch(context: *mut *mut c_void, desc: *mut u8) -> u32 
                     }
                 }
             }
+            if ty == DISPATCH_UPSCALE {
+                swap_planes(&mut patches, desc);
+            }
             code = (api.dispatch)(context, desc);
         }
     });
@@ -384,6 +390,78 @@ extern "system" fn ffxDispatch(context: *mut *mut c_void, desc: *mut u8) -> u32 
         tracing::warn!(code, "ffxDispatch on the host DLL");
     }
     code
+}
+
+/// (mopsbb4) The title gives its near plane as 10000 and its far plane as
+/// 0.05 (reversed, its depth being inverted); the PC upscaler's frame
+/// generation (OptiScaler's FSR FG) takes them as they come and rebuilds
+/// depth wrong, which shakes and twists generated frames most near the
+/// camera. Near and far go to the PC DLL in order, the depth-inverted flag
+/// saying the rest. `VICTORY_FSR_SWAP_PLANES=0` passes them as they are.
+///
+/// # Safety
+/// `desc` is an upscale description the title passed.
+unsafe fn swap_planes(patches: &mut Patches, desc: *mut u8) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_FSR_SWAP_PLANES").is_none_or(|v| v != "0")) {
+        return;
+    }
+    // near and far are the floats at +52 and +56 after the resources: the
+    // high half of the word at +48 and the low half of the word at +56
+    let at = 24 + 7 * RESOURCE_SIZE;
+    // SAFETY: as the caller says; both words lie inside the description
+    // and are aligned (the description is, and `at` is a multiple of 8).
+    unsafe {
+        let a = desc.add(at + 48).cast::<usize>();
+        let b = desc.add(at + 56).cast::<usize>();
+        if !a.is_aligned() {
+            return;
+        }
+        let (wa, wb) = (a.read() as u64, b.read() as u64);
+        let near = f32::from_bits((wa >> 32) as u32);
+        let far = f32::from_bits(wb as u32);
+        if !(near > far && far > 0.0) {
+            return;
+        }
+        let na = (wa & 0xffff_ffff) | (u64::from(far.to_bits()) << 32);
+        let nb = (wb & !0xffff_ffff) | u64::from(near.to_bits());
+        patches.set(a, na as usize);
+        patches.set(b, nb as usize);
+    }
+}
+
+/// (mopsbb4) The upscale dispatch's numbers (`ffxDispatchDescUpscale` after its
+/// seven resources), every 120th call and at each reset: what frame
+/// generation behind the upscaler is given for the camera and the motion.
+fn upscale_params(desc: *const u8) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let n = CALLS.fetch_add(1, Ordering::Relaxed);
+    let at = 24 + 7 * RESOURCE_SIZE;
+    // SAFETY: the words after the resources of an upscale description.
+    let f = |o: usize| unsafe { desc.add(at + o).cast::<f32>().read_unaligned() };
+    let u = |o: usize| unsafe { desc.add(at + o).cast::<u32>().read_unaligned() };
+    let b = |o: usize| unsafe { desc.add(at + o).read() };
+    let reset = b(48) != 0;
+    if n % 120 != 0 && !reset {
+        return;
+    }
+    tracing::info!(
+        n,
+        jitter = format_args!("{:.3},{:.3}", f(0), f(4)),
+        mv_scale = format_args!("{},{}", f(8), f(12)),
+        render = format_args!("{}x{}", u(16), u(20)),
+        upscale = format_args!("{}x{}", u(24), u(28)),
+        frame_ms = f(40),
+        pre_exposure = f(44),
+        reset,
+        near = f(52),
+        far = f(56),
+        fov = f(60),
+        meters = f(64),
+        flags = format_args!("{:#x}", u(68)),
+        "(mopsbb4) FSR upscale dispatch"
+    );
 }
 
 pub(crate) fn module() -> HleModule {
