@@ -8674,6 +8674,20 @@ impl<'a> Lower<'a> {
                         self.cross_lane(false)?;
                         self.lane_bit(c, lo, hi)
                     }
+                    // (From Kemerd) A mask of all lanes or none (`s_cselect_b64
+                    // vcc, -1, 0` on a scalar test): each lane's bit is the
+                    // scalar condition. Only for a program made from pieces.
+                    None if self.made_from_pieces() => {
+                        let lo = mask.ok_or(UNTRACKED)?;
+                        let hi = match v.src.get(2) {
+                            Some(&Operand::Scalar { code, .. }) if self.x.native.wave64 => {
+                                inst.read(Reg::S(code + 1)).ok_or(UNTRACKED)?
+                            }
+                            _ => lo,
+                        };
+                        let m = self.x.st.uniform_bits(lo, hi).ok_or(UNTRACKED)?;
+                        self.boolean(m, c)?
+                    }
                     None => return Err(UNTRACKED),
                 };
                 if v.abs != 0 || v.neg != 0 {
@@ -10524,6 +10538,19 @@ impl<'a> Lower<'a> {
                 (attribute, eval)
             }
             // P0, the provoking vertex: a flat (nointerpolation) input.
+            // (mopsbb4) P0 of an attribute the program also interpolates:
+            // vertex 0's value, the element being per vertex then.
+            Interp::Vertex {
+                attribute,
+                vertex: 2,
+            } if self.interpolated(attribute.row) => (
+                attribute,
+                Eval::Weights {
+                    p0: true,
+                    i: None,
+                    j: None,
+                },
+            ),
             Interp::Vertex {
                 attribute,
                 vertex: 2,
@@ -10676,9 +10703,9 @@ impl<'a> Lower<'a> {
     fn per_vertex(&self, row: u8) -> bool {
         self.x.io.interps.iter().any(|(_, i)| match *i {
             Interp::Weighted { attribute } => attribute.row == row,
-            Interp::Vertex { attribute, vertex } => {
-                attribute.row == row && vertex != 2 && self.interpolated(row)
-            }
+            // (mopsbb4) P0 too, where the row is also interpolated: then it
+            // is vertex 0's value, read per vertex as P10 and P20 are
+            Interp::Vertex { attribute, .. } => attribute.row == row && self.interpolated(row),
             Interp::Interpolated { .. } => false,
         })
     }
@@ -10703,9 +10730,23 @@ impl<'a> Lower<'a> {
             Eval::Mode(mode) => mode,
             Eval::Weights { .. } => 1,
         };
+        // (mopsbb4) A pipeline made from pieces is never multisampled (its
+        // state piece is refused otherwise): centroid and sample positions are
+        // the pixel's centre there, so the three modes of each kind are one.
+        let mode = match mode {
+            3 | 6 if self.made_from_pieces() => 2,
+            5 | 7 if self.made_from_pieces() => 4,
+            m => m,
+        };
         let e = &mut self.s.inputs[id];
         if e.interp != mode && e.usage != 0 {
-            return Err("one input interpolated two ways");
+            // (mopsbb4) which two ways, for the log
+            return Err(match (e.interp.min(mode), e.interp.max(mode)) {
+                (1, 2..=3 | 6) => "one input interpolated two ways (constant and perspective)",
+                (1, _) => "one input interpolated two ways (constant and linear)",
+                (2..=3 | 6, 4..=5 | 7) => "one input interpolated two ways (perspective and linear)",
+                _ => "one input interpolated two ways",
+            });
         }
         e.interp = mode;
         let Eval::Weights { p0, i, j } = eval else {
@@ -12270,14 +12311,56 @@ impl<'a> Lower<'a> {
             Some("xyzw") => Some(4),
             _ => None,
         };
-        let bytes = e.format == crate::pieces::R8G8B8A8_UNORM;
+        let unorm = e.format == crate::pieces::R8G8B8A8_UNORM;
+        let uint = e.format == crate::pieces::R8G8B8A8_UINT;
+        let bytes = unorm || uint;
         let (first, count) = match (dwords, typed, format.and_then(|f| buffer_format(f))) {
             // Whole dwords of a float element.
             (Some(n), None, None) if !bytes && within.is_multiple_of(4) => (within / 4, n),
             // All four bytes as normalized values, or some of the first.
-            (None, Some(n), Some((&[8, 8, 8, 8], Numeric::Unorm))) if bytes && within == 0 => (0, n),
+            (None, Some(n), Some((&[8, 8, 8, 8], Numeric::Unorm))) if unorm && within == 0 => (0, n),
             // One byte as a normalized value.
-            (None, Some(1), Some((&[8], Numeric::Unorm))) if bytes => (within, 1),
+            (None, Some(1), Some((&[8], Numeric::Unorm))) if unorm => (within, 1),
+            // (mopsbb4) The same of an element of unsigned bytes.
+            (None, Some(n), Some((&[8, 8, 8, 8], Numeric::Uint))) if uint && within == 0 => (0, n),
+            (None, Some(1), Some((&[8], Numeric::Uint))) if uint => (within, 1),
+            // (mopsbb4) The four bytes as one raw dword: packed again below
+            // from the channels the host's input assembler gives.
+            (Some(1), None, None) if bytes && within == 0 => {
+                let Some(Operand::Vector { reg, .. }) = *data else {
+                    return Err("a buffer result");
+                };
+                let c = self.cur;
+                let mut packed = self.s.m.i32(0);
+                for k in 0..4u8 {
+                    let (id, col) = self
+                        .find_input(e.row, k)
+                        .ok_or("a vertex input the signature lacks")?;
+                    let x = match self.load_input(id, col) {
+                        Val::I32(x) => x,
+                        Val::Bit(x) => self.s.m.cast(c, Cast::ZExt, x, self.s.t.i32),
+                        Val::Missing(w) => return Err(w),
+                    };
+                    let byte = if unorm {
+                        // the float back to its byte: x * 255, to nearest
+                        let f = self.s.m.cast(c, Cast::Bitcast, x, self.s.t.f32);
+                        let k255 = self.s.m.f32(255.0f32.to_bits());
+                        let half = self.s.m.f32(0.5f32.to_bits());
+                        let scaled = self.s.m.bin(c, Bin::Mul, f, k255);
+                        let near = self.s.m.bin(c, Bin::Add, scaled, half);
+                        self.s.m.cast(c, Cast::FpToUi, near, self.s.t.i32)
+                    } else {
+                        x
+                    };
+                    let mask = self.s.m.i32(0xff);
+                    let byte = self.s.m.bin(c, Bin::And, byte, mask);
+                    let shift = self.s.m.i32(8 * u32::from(k));
+                    let moved = self.s.m.bin(c, Bin::Shl, byte, shift);
+                    packed = self.s.m.bin(c, Bin::Or, packed, moved);
+                }
+                self.write(inst, Reg::V(reg), packed, guard);
+                return Ok(());
+            }
             _ => return Err("a vertex fetch of a form or format that is not handled"),
         };
         if first + count > channels {

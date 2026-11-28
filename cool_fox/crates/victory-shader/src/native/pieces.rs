@@ -365,9 +365,14 @@ pub(crate) fn element_shape(format: u32) -> Option<(u32, u8)> {
         16 => Some((8, 2)),
         41 => Some((4, 1)),
         R8G8B8A8_UNORM => Some((4, 4)),
+        // (mopsbb4) the four bytes as unsigned integers
+        R8G8B8A8_UINT => Some((4, 4)),
         _ => None,
     }
 }
+
+/// (mopsbb4) The byte-wise element format of unsigned integers.
+pub(crate) const R8G8B8A8_UINT: u32 = 30;
 
 /// The one byte-wise element format among [`element_shape`]'s.
 pub(crate) const R8G8B8A8_UNORM: u32 = 28;
@@ -1112,7 +1117,8 @@ impl Graphics {
                     name: &e.name,
                     index: e.index,
                     system: 0,
-                    component: 3,
+                    // (mopsbb4) an integer element is read as the integers
+                    component: if e.format == R8G8B8A8_UINT { 1 } else { 3 },
                     register: i as u32,
                     mask: (1 << channels) - 1,
                 })

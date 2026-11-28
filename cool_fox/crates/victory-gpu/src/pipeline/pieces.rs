@@ -455,13 +455,63 @@ pub(crate) fn graphics(
     let d: GraphicsDesc = described(desc, 0x68).ok_or("a description that is not there to read")?;
     rooted(d.root)?;
     let (stages, state) = graphics_parts(&d)?;
-    refuse_untranslated(stages.iter().map(|(_, bytes)| bytes.as_slice()))?;
+    // (mopsbb4) What the pipeline draws into, for the tally of outcomes.
+    let formats = {
+        let t = &state.targets;
+        let n = (t.NumRenderTargets as usize).min(8);
+        let f: Vec<String> = t.RTFormats[..n].iter().map(|f| f.0.to_string()).collect();
+        format!("[{}] d{}", f.join(","), state.depth_format.0)
+    };
+    if let Err(why) = refuse_untranslated(stages.iter().map(|(_, bytes)| bytes.as_slice())) {
+        tally(why, &formats);
+        return Err(why);
+    }
     let shaders: Vec<Arc<Shader>> = stages
         .into_iter()
         .map(|(stage, bytes)| shader_of(stage, Cow::Owned(bytes)))
         .collect();
-    refuse_failed(&shaders)?;
+    if let Err(why) = refuse_failed(&shaders) {
+        tally(why, &formats);
+        // (mopsbb4) which stages of a pass with five targets fail, by hash
+        // (their translation errors are logged under the same hash)
+        if state.targets.NumRenderTargets >= 5 {
+            static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            for s in shaders.iter().filter(|s| s.translated().is_none()) {
+                if seen.len() < 400 && !seen.contains(&s.hash) {
+                    seen.push(s.hash.clone());
+                    let inputs: Vec<String> = state
+                        .inputs
+                        .iter()
+                        .zip(&state.names)
+                        .map(|(e, n)| format!("{}{}:{}@{}", n.to_string_lossy(), e.SemanticIndex, e.Format.0, e.AlignedByteOffset))
+                        .collect();
+                    tracing::warn!(stage = s.stage, hash = %s.hash, inputs = %inputs.join(" "), "(mopsbb4) a stage of a pass into {formats} does not translate");
+                }
+            }
+        }
+        return Err(why);
+    }
+    tally("MADE", &formats);
     Ok(hand_out(shaders, Some(Box::new(state)), iid, out))
+}
+
+/// (mopsbb4) Graphics pipelines from pieces by outcome and by the formats
+/// they draw into (render targets, depth), logged at each power of two
+/// from 256: which kinds of pass are made and which are not.
+fn tally(what: &'static str, formats: &str) {
+    use std::collections::HashMap;
+    static T: std::sync::Mutex<Option<HashMap<(String, &'static str), u32>>> = std::sync::Mutex::new(None);
+    let mut t = T.lock().unwrap_or_else(|e| e.into_inner());
+    let m = t.get_or_insert_with(HashMap::new);
+    *m.entry((formats.to_owned(), what)).or_insert(0) += 1;
+    let all: u32 = m.values().sum();
+    if all >= 256 && all.is_power_of_two() {
+        let mut v: Vec<_> = m.iter().collect();
+        v.sort_by(|a, b| b.1.cmp(a.1));
+        let text: Vec<String> = v.iter().take(40).map(|((f, w), n)| format!("{n} {f} {w}")).collect();
+        tracing::warn!("(mopsbb4) graphics from pieces by targets after {all}: {}", text.join(" | "));
+    }
 }
 
 /// Says once per reason what the registers of a packet that does not parse
