@@ -8348,7 +8348,8 @@ impl Batch {
         }
         #[cfg(feature = "diagnostics")]
         let wide_started = std::time::Instant::now();
-        crate::shadow::wide_each(spans.len() + due.len(), move |i| {
+        // (trustno1 #126) The textures one to a thread; the copies as `VICTORY_WIDE_CHUNK` says.
+        crate::shadow::wide_each_from(spans.len() + due.len(), due.len(), crate::shadow::wide_chunk(), move |i| {
             // The textures first: they are the longer pieces.
             let Some(i) = i.checked_sub(due.len()) else {
                 #[cfg(feature = "diagnostics")]
@@ -8555,7 +8556,7 @@ impl Batch {
             if light {
                 // A number to a free thread, not a job to each copy.
                 let refreshes = std::mem::take(&mut self.refreshes);
-                crate::shadow::wide_each(refreshes.len(), move |i| {
+                crate::shadow::wide_each_from(refreshes.len(), 0, crate::shadow::wide_chunk(), move |i| {
                     let (shadow, from, to) = &refreshes[i];
                     if refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
                         #[cfg(feature = "diagnostics")]
