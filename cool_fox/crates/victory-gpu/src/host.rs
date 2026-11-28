@@ -7620,6 +7620,23 @@ static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::A
 #[cfg(feature = "diagnostics")]
 static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// (mopsbb4, diagnostics) Inside `flush_all`: ns asking ahead, ns in the
+/// wide pass, ranges asked ahead, refreshes that went wide.
+#[cfg(feature = "diagnostics")]
+static FLUSH_PARTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// (mopsbb4, diagnostics) Inside `refresh_front`: ns gathering, ns telling
+/// apart those with nothing new, ns in the wide pass, spans, textures due,
+/// spans left after the telling apart.
+#[cfg(feature = "diagnostics")]
+/// Then, summed over the wide pass's threads: ns telling apart, how many had
+/// nothing new, ns updating, how many updated, ns refreshing textures.
+#[cfg(feature = "diagnostics")]
+static WIDE_PARTS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+#[cfg(feature = "diagnostics")]
+static FRONT_PARTS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
 /// Counts into [`SPLIT`].
 #[cfg(feature = "diagnostics")]
 struct Split(std::cell::Cell<std::time::Instant>);
@@ -7645,6 +7662,21 @@ impl Split {
 /// The split of the preparing, per frame, for the frame-rate line.
 #[cfg(feature = "diagnostics")]
 fn split_line(frames: f64) {
+    let fp: Vec<f64> = FLUSH_PARTS.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let fr: Vec<f64> = FRONT_PARTS.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let wp: Vec<f64> = WIDE_PARTS.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    tracing::info!(
+        "(mopsbb4) wide pass per frame, all threads: telling apart {:.2} ms ({:.0} with nothing new), updating {:.2} ms ({:.0} updated), textures {:.2} ms",
+        wp[0] / 1e6, wp[1], wp[2] / 1e6, wp[3], wp[4] / 1e6
+    );
+    tracing::info!(
+        "(mopsbb4) front refreshes per frame: gathering {:.2} ms, telling apart and asking ahead {:.2} ms, the wide pass {:.2} ms; {:.0} spans, {:.0} textures due, {:.0} spans left",
+        fr[0] / 1e6, fr[1] / 1e6, fr[2] / 1e6, fr[3], fr[4], fr[5]
+    );
+    tracing::info!(
+        "(mopsbb4) refresh flush parts per frame: asking ahead {:.2} ms for {:.0} ranges, the update pass {:.2} ms over {:.0} refreshes",
+        fp[0] / 1e6, fp[2], fp[1] / 1e6, fp[3]
+    );
     let ms: Vec<f64> = SPLIT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
     let f: Vec<f64> = FLUSHES.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     let e: Vec<f64> = crate::watch::early_asks().iter().map(|&n| n as f64 / frames).collect();
@@ -8092,6 +8124,8 @@ impl Batch {
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
     /// submission beginning at each of `parts`.
     fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize]) {
+        #[cfg(feature = "diagnostics")]
+        let gather_started = std::time::Instant::now();
         let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
         let mut due = Vec::new();
         let mut touches = Vec::new();
@@ -8135,6 +8169,12 @@ impl Batch {
         }
         let _flush = crate::timeline::span("refreshes of copies");
         let started = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        {
+            FRONT_PARTS[0].fetch_add(gather_started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            FRONT_PARTS[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
+            FRONT_PARTS[4].fetch_add(due.len() as u64, Ordering::Relaxed);
+        }
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
         // Those known to copy nothing are said so here, unless they are very
         // many: then beside the others.
@@ -8155,20 +8195,48 @@ impl Batch {
         }
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        {
+            FRONT_PARTS[1].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            FRONT_PARTS[5].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        }
+        #[cfg(feature = "diagnostics")]
+        let wide_started = std::time::Instant::now();
         crate::shadow::wide_each(spans.len() + due.len(), move |i| {
             // The textures first: they are the longer pieces.
             let Some(i) = i.checked_sub(due.len()) else {
+                #[cfg(feature = "diagnostics")]
+                let t = std::time::Instant::now();
                 due[i].refresh();
+                #[cfg(feature = "diagnostics")]
+                WIDE_PARTS[4].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 return;
             };
             let (shadow, from, to) = &spans[i];
+            #[cfg(feature = "diagnostics")]
+            let t = std::time::Instant::now();
             if many && shadow.nothing_new(*from, *to - *from) {
                 #[cfg(feature = "diagnostics")]
-                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                {
+                    FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                    WIDE_PARTS[0].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    WIDE_PARTS[1].fetch_add(1, Ordering::Relaxed);
+                }
                 return;
             }
+            #[cfg(feature = "diagnostics")]
+            let t2 = std::time::Instant::now();
+            #[cfg(feature = "diagnostics")]
+            WIDE_PARTS[0].fetch_add((t2 - t).as_nanos() as u64, Ordering::Relaxed);
             Self::update(shadow, *from, *to);
+            #[cfg(feature = "diagnostics")]
+            {
+                WIDE_PARTS[2].fetch_add(t2.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                WIDE_PARTS[3].fetch_add(1, Ordering::Relaxed);
+            }
         });
+        #[cfg(feature = "diagnostics")]
+        FRONT_PARTS[2].fetch_add(wide_started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if ahead {
             crate::watch::ask_ahead_done();
         }
@@ -8320,7 +8388,16 @@ impl Batch {
                 .collect();
             crate::watch::ask_ahead(&ranges);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            {
+                FLUSH_PARTS[0].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                FLUSH_PARTS[2].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+            }
         }
+        #[cfg(feature = "diagnostics")]
+        let wide_started = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        FLUSH_PARTS[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
         if wide_refresh() && self.refreshes.len() >= 4 {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
@@ -8356,6 +8433,8 @@ impl Batch {
                 Self::update(&shadow, from, to);
             }
         }
+        #[cfg(feature = "diagnostics")]
+        FLUSH_PARTS[1].fetch_add(wide_started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if ahead {
             crate::watch::ask_ahead_done();
         }
