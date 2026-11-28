@@ -41,6 +41,15 @@ pub(crate) fn counts() -> (u64, u64) {
 /// (the BLAKE3 of its sources, `build.rs`), the settings it runs with, and
 /// what it was told of the host. Not our executable: a rebuild of anything
 /// else used to translate every shader again.
+/// (From Kemerd) The key of a container that did not translate in this build.
+#[cfg(windows)]
+pub(crate) fn untranslated_key(container: &[u8]) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(&build());
+    hash.update(blake3::hash(container).as_bytes());
+    *hash.finalize().as_bytes()
+}
+
 fn build() -> [u8; 32] {
     // The view heap's null slot differs by host GPU: a translation cached
     // without the clamp must not be served (`host_settings` below).

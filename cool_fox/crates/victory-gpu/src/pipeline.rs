@@ -100,6 +100,13 @@ pub(crate) fn kept() -> [u64; 7] {
     ]
 }
 
+/// (From Kemerd/VIctory-NVIDIA-RT) The shared container for `bytes` that come
+/// owned: a container put together from loose pieces ([`pieces`]).
+#[cfg(windows)]
+fn shader_of(stage: &'static str, bytes: std::borrow::Cow<[u8]>) -> Arc<Shader> {
+    shader(stage, &bytes)
+}
+
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
@@ -179,6 +186,11 @@ impl Shader {
                         "shader does not translate; its pipelines' draws are dropped"
                     ),
                 }
+                // (From Kemerd) a container from pieces that did not translate is kept
+                // for the next run, which refuses it (`pieces::refuse_untranslated`)
+                if done.is_err() {
+                    pieces::note_untranslated(&self.container);
+                }
                 done.ok()
             })
             .as_ref()
@@ -189,9 +201,9 @@ impl Shader {
 impl Shader {
     /// The console programs of the container; `None` if they are not known.
     pub(crate) fn programs(&self) -> Option<Vec<victory_shader::NativeProgram>> {
-        use victory_shader::{Container, FourCC};
+        use victory_shader::Container;
         let c = Container::parse(&self.container).ok()?;
-        let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
+        let part = c.native_part()?;
         victory_shader::native_programs(part.data).ok()
     }
 }
@@ -213,11 +225,11 @@ fn loose(container: &[u8]) -> bool {
 }
 
 fn translate(container: &[u8]) -> Result<Translated, String> {
-    use victory_shader::{Container, FourCC, HwStage};
+    use victory_shader::{Container, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
     let c = Container::parse(container).map_err(|e| e.to_string())?;
-    let programs = match c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) {
+    let programs = match c.native_part() {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
@@ -299,7 +311,7 @@ static BUILDER: Mutex<Builder> = Mutex::new(Builder {
 /// Whether `shaders` are a pipeline of the structure builder.
 #[cfg(windows)]
 fn of_builder(shaders: &[Arc<Shader>]) -> bool {
-    use victory_shader::{Container, FourCC};
+    use victory_shader::Container;
     let [shader] = shaders else { return false };
     if shader.stage != "compute" {
         return false;
@@ -307,7 +319,7 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
     let Ok(c) = Container::parse(&shader.container) else {
         return false;
     };
-    c.part(FourCC::DXIL)
+    c.native_part()
         .and_then(|part| victory_shader::native_programs(part.data).ok())
         .is_some_and(|programs| programs.iter().any(victory_shader::spill::is_spilled))
 }
@@ -782,6 +794,10 @@ pub mod known;
 mod library;
 #[cfg(windows)]
 mod make;
+/// (From Kemerd/VIctory-NVIDIA-RT) Pipelines a title makes from loose pieces
+/// (device methods 0x218 and 0x1c8), with `VICTORY_PIPELINE_PIECES=1`.
+#[cfg(windows)]
+pub(crate) mod pieces;
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline
 /// has loaded for a while (`library::trim`); called by the host's sweep.

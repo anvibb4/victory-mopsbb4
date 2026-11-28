@@ -369,6 +369,36 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };
     }
+    // (From Kemerd/VIctory-NVIDIA-RT) `VICTORY_PIPELINE_PIECES=1` (off by default):
+    // make the pipeline from the loose pieces the description names
+    // (`pipeline::pieces`): compute for 0x218, graphics for 0x1c8. A description
+    // that is not understood well enough is refused there with its reason
+    // (logged once per reason), and the call then answers as before.
+    #[cfg(windows)]
+    {
+        use std::sync::Mutex;
+        if crate::pipeline::pieces::asked() {
+            let made = match SLOT {
+                0x218 => crate::pipeline::pieces::compute(desc, _iid, out),
+                _ => crate::pipeline::pieces::graphics(desc, _iid, out),
+            };
+            match made {
+                Ok(answer) => return answer,
+                Err(why) => {
+                    static REFUSED: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+                    let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+                    if !refused.contains(&why) {
+                        refused.push(why);
+                        tracing::warn!(
+                            slot = format_args!("{:#x}", SLOT),
+                            calls,
+                            "a pipeline is not made from its pieces: {why} (logged once for this reason)"
+                        );
+                    }
+                }
+            }
+        }
+    }
     if calls <= 4 || calls.is_power_of_two() {
         // Sixteen 64-bit words at `at`, read through the kernel: neither
         // pointer is known to be mapped.

@@ -383,15 +383,6 @@ pub struct UserData {
     pub dword: u32,
 }
 
-/// Translates the vertex, pixel, compute or mesh program of a console
-/// shader container.
-///
-/// A program refused because the first half of an interpolation is read as
-/// data is translated once more with first halves evaluated as the pair
-/// they start (`lower::with_first_half_pairs`), and only such a program:
-/// with that on for every program, 8,551 pixel programs of the title that
-/// already translated came out changed (an extra evaluation in each), for
-/// the sake of 9 that did not translate.
 thread_local! {
     /// (mopsbb4) This thread translates a shader `VICTORY_WAVE_LOOSE` names: the
     /// approximate forms `VICTORY_WAVE_LOCAL=idiom` refuses are allowed for it.
@@ -407,6 +398,15 @@ pub fn with_loose<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// Translates the vertex, pixel, compute or mesh program of a console
+/// shader container.
+///
+/// A program refused because the first half of an interpolation is read as
+/// data is translated once more with first halves evaluated as the pair
+/// they start (`lower::with_first_half_pairs`), and only such a program:
+/// with that on for every program, 8,551 pixel programs of the title that
+/// already translated came out changed (an extra evaluation in each), for
+/// the sake of 9 that did not translate.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
@@ -419,10 +419,9 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
-        .part(FourCC::DXIL)
-        .or(c.part(FourCC::ACCC))
+        .native_part()
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let native = crate::native_programs(dxil.data)?
+    let mut native = crate::native_programs(dxil.data)?
         .into_iter()
         .find(|p| {
             matches!(
@@ -438,7 +437,16 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let st = structure::structure(&p);
-    let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
+    let mut res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok());
+    // (From Kemerd) a program made from pieces that does not trace may have its
+    // heap's base one SGPR lower than guessed: try the code's placement, and keep
+    // the first error when that does not trace either.
+    if res.is_err() && crate::pieces::place_heap(&mut native, &p) {
+        if let Ok(moved) = resource::track(&p, &native.layout, native.stage, st.as_ref().ok()) {
+            res = Ok(moved);
+        }
+    }
+    let res = res?;
     let io = io::raise(&p, &native)?;
     let st = st?;
     emit(&c, &native, &p, &st, &io, &res)
@@ -475,6 +483,16 @@ pub fn with_wave_wide<T>(on: bool, translate: impl FnOnce() -> T) -> T {
     }
     let _restore = Restore(WIDE_HERE.replace(on));
     translate()
+}
+
+/// (From Kemerd) Runs `f` as on a host whose widest wave has `lanes` lanes, on this
+/// thread only (tests outside this module that translate for both kinds of host).
+#[cfg(test)]
+pub(crate) fn with_test_host_wave<R>(lanes: u32, f: impl FnOnce() -> R) -> R {
+    let was = lower::TEST_HOST_WAVE.replace(Some(lanes));
+    let r = f();
+    lower::TEST_HOST_WAVE.set(was);
+    r
 }
 
 /// Emits a program whose earlier stages already ran.

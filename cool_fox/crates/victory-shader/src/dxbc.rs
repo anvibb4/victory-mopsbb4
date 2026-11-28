@@ -16,6 +16,10 @@ use crate::ShaderError;
 pub struct FourCC(pub [u8; 4]);
 
 impl FourCC {
+    /// (From Kemerd/VIctory-NVIDIA-RT) A program a title passed as loose pieces,
+    /// in a container of our own making (`crate::pieces`); no title's container
+    /// has this part.
+    pub const PIECES: FourCC = FourCC(*b"VPCS");
     pub const DXIL: FourCC = FourCC(*b"DXIL");
     /// Native code another compiler made, in place of `DXIL` (VIctory upstream 0b35b7f).
     pub const ACCC: FourCC = FourCC(*b"ACCC");
@@ -106,6 +110,12 @@ impl<'a> Container<'a> {
             version,
             parts,
         })
+    }
+
+    /// (From Kemerd/VIctory-NVIDIA-RT) The part that holds the container's native
+    /// programs: `DXIL`, else `ACCC`, else the part of a program made from loose pieces.
+    pub fn native_part(&self) -> Option<&Part<'a>> {
+        self.part(FourCC::DXIL).or(self.part(FourCC::ACCC)).or(self.part(FourCC::PIECES))
     }
 
     pub fn part(&self, fourcc: FourCC) -> Option<&Part<'a>> {
