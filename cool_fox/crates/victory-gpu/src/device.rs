@@ -382,6 +382,24 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
                 0x218 => crate::pipeline::pieces::compute(desc, _iid, out),
                 _ => crate::pipeline::pieces::graphics(desc, _iid, out),
             };
+            // (mopsbb4) Made and refused by reason, logged at each power of two
+            // of calls: which refusals cost the most pipelines.
+            static TALLY: Mutex<Vec<(&str, u32)>> = Mutex::new(Vec::new());
+            {
+                let key = match &made { Ok(_) => "MADE", Err(why) => *why };
+                let mut t = TALLY.lock().unwrap_or_else(|e| e.into_inner());
+                match t.iter_mut().find(|(k, _)| *k == key) {
+                    Some(e) => e.1 += 1,
+                    None => t.push((key, 1)),
+                }
+                let all: u32 = t.iter().map(|e| e.1).sum();
+                if all >= 64 && all.is_power_of_two() {
+                    let mut v = t.clone();
+                    v.sort_by(|a, b| b.1.cmp(&a.1));
+                    let text: Vec<String> = v.iter().map(|(k, n)| format!("{n} {k}")).collect();
+                    tracing::warn!("(mopsbb4) pipelines from pieces after {all} calls: {}", text.join(" | "));
+                }
+            }
             match made {
                 Ok(answer) => return answer,
                 Err(why) => {

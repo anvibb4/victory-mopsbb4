@@ -168,6 +168,19 @@ fn clip_distances(pos_format: u32, out_cntl: u32) -> Result<u8, Refusal> {
     if pos_format & 0xf != 4 {
         return Err("SPI_SHADER_POS_FORMAT POS0_EXPORT_FORMAT other than 4COMP (4)");
     }
+    // (mopsbb4) A cull distance on the channel of a clip distance changes
+    // nothing a draw shows (radeonsi enables culling on every clip distance,
+    // `culldist_mask |= clipdist_mask`: a primitive wholly outside is clipped
+    // away anyway), and VS_OUT_MISC_SIDE_BUS_ENA (bit 24) is a path for the
+    // miscellaneous vector, which is refused on its own: both are let be.
+    // The title's calls hold 0x1400101 (clip 0, cull 0, the first vector,
+    // the side bus).
+    let cull = out_cntl >> 8 & 0xff;
+    let out_cntl = if cull & !(out_cntl & CL_CLIP_DIST_ENA) == 0 {
+        out_cntl & !0xff00 & !(1 << 24)
+    } else {
+        out_cntl
+    };
     let rest = out_cntl & !(CL_CLIP_DIST_ENA | CL_CCDIST0_VEC | CL_CCDIST1_VEC);
     if rest != 0 {
         return Err(outside(
@@ -539,6 +552,9 @@ pub struct Element {
     pub format: u32,
     /// Byte offset in the vertex.
     pub offset: u32,
+    /// (mopsbb4) Its semantic index (word 0: COLOR0 and COLOR1 of the same
+    /// layout carry 0 and 1 there).
+    pub index: u32,
 }
 
 /// The fixed-function registers of a graphics packet, as stored. What each
@@ -554,6 +570,12 @@ pub struct Registers {
     pub db_stencilrefmask_bf: u32,
     pub cb_target_mask: u32,
     pub cb_blend_control: [u32; 8],
+    /// (mopsbb4) The three dwords at +0xac: `PA_SU_POLY_OFFSET_CLAMP`,
+    /// `PA_SU_POLY_OFFSET_FRONT_SCALE` (the slope, times 16) and
+    /// `PA_SU_POLY_OFFSET_FRONT_OFFSET`, as floats (the register order; the
+    /// title's calls hold e.g. 0 / 16.0 / 0 and 0.003 / 29.0 / 0, and the
+    /// offset is enabled in every `PA_SU_SC_MODE_CNTL` seen).
+    pub poly_offset: [u32; 3],
 }
 
 /// A pixel program's part of the packet.
@@ -628,17 +650,11 @@ impl Graphics {
         // DB_DEPTH_CONTROL sit where polygon offset values would (a guess),
         // the one after DB_STENCILREFMASK_BF is not identified; each is
         // named, so that a refusal says which one carried a value.
-        for (i, why) in [
-            "a graphics packet with a value at +0xac, where depth bias was guessed (zero in every call captured)",
-            "a graphics packet with a value at +0xb0, where depth bias was guessed (zero in every call captured)",
-            "a graphics packet with a value at +0xb4, where depth bias was guessed (zero in every call captured)",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if word(G_DEPTH_BIAS + 4 * i) != 0 {
-                return Err(why);
-            }
+        // (mopsbb4) The polygon offset: clamp, slope times 16, offset, as
+        // floats. A value that is not a finite float is refused.
+        let poly_offset: [u32; 3] = std::array::from_fn(|i| word(G_DEPTH_BIAS + 4 * i));
+        if poly_offset.iter().any(|&w| !f32::from_bits(w).is_finite()) {
+            return Err("a polygon offset that is not a finite float");
         }
         if word(G_UNKNOWN) != 0 {
             return Err(
@@ -911,7 +927,6 @@ impl Graphics {
             // offset). All were zero wherever seen, so that order is a
             // guess, and each refusal names the word that carried a value.
             for (at, why) in [
-                (0, "an input element with a value in word 0 (the semantic index, by a guess)"),
                 (2, "an input element with a value in word 2 (the slot, by a guess)"),
                 (4, "an input element with a value in word 4 (the class, by a guess)"),
                 (5, "an input element with a value in word 5 (the step rate, by a guess)"),
@@ -923,11 +938,21 @@ impl Graphics {
             if words[3] > 0x800 {
                 return Err("an input element at an implausible byte offset");
             }
+            if words[0] > 31 {
+                return Err("an input element with an implausible semantic index");
+            }
+            if elements
+                .iter()
+                .any(|e: &Element| e.index == words[0] && e.name.as_bytes().eq_ignore_ascii_case(name))
+            {
+                return Err("two input elements of the same semantic and index");
+            }
             elements.push(Element {
                 // (checked ASCII above)
                 name: String::from_utf8_lossy(name).into_owned(),
                 format: words[1],
                 offset: words[3],
+                index: words[0],
             });
         }
         if at != block {
@@ -944,6 +969,7 @@ impl Graphics {
                 db_stencilrefmask_bf: word(G_STENCILREFMASK + 4),
                 cb_target_mask: word(G_TARGET_MASK),
                 cb_blend_control: std::array::from_fn(|i| word(G_BLEND + 4 * i)),
+                poly_offset,
             },
             target_formats,
             targets,
@@ -1069,7 +1095,7 @@ impl Graphics {
         for (e, to) in self.elements.iter().zip(extra.chunks_exact_mut(ELEMENT)) {
             to[..e.name.len()].copy_from_slice(e.name.as_bytes());
             // semantic index, format, slot, byte offset
-            for (i, v) in [0, e.format, 0, e.offset].into_iter().enumerate() {
+            for (i, v) in [e.index, e.format, 0, e.offset].into_iter().enumerate() {
                 to[NAME + 4 * i..NAME + 4 * i + 4].copy_from_slice(&v.to_le_bytes());
             }
         }
@@ -1084,7 +1110,7 @@ impl Graphics {
                 let (_, channels) = element_shape(e.format)?;
                 Some(Row {
                     name: &e.name,
-                    index: 0,
+                    index: e.index,
                     system: 0,
                     component: 3,
                     register: i as u32,
@@ -2008,7 +2034,8 @@ mod tests {
             Element {
                 name: "COLOR".into(),
                 format: 28,
-                offset: 12
+                offset: 12,
+                index: 0
             }
         );
         let code = code(11);
@@ -2278,7 +2305,7 @@ mod tests {
             refused(&|p| put(p, G_VS_OUT_CONFIG, 0x100)),
             "unknown output bits"
         );
-        assert!(refused(&|p| put(p, G_DEPTH_BIAS + 4, 1)), "depth bias");
+        assert!(refused(&|p| put(p, G_DEPTH_BIAS + 4, 0x7f80_0000)), "depth bias");
     }
 
     /// The reason a packet is refused for, with the state piece `state`.
@@ -2475,18 +2502,19 @@ mod tests {
             let why = clip_distances(0x44, 1 | vec0 | bits).unwrap_err();
             assert!(why.contains(field), "{bits:#x}: {why}");
         };
-        named(1 << 8, "CULL_DIST_ENA");
+        // (mopsbb4) a cull distance on a clip distance's channel is let be
+        assert_eq!(clip_distances(0x44, 1 | vec0 | 1 << 8), Ok(1));
         named(1 << 15, "CULL_DIST_ENA");
         named(1 << 16, "USE_VTX_POINT_SIZE");
         named(1 << 19, "VIEWPORT_INDX");
         named(1 << 21, "VS_OUT_MISC_VEC_ENA");
-        named(1 << 24, "VS_OUT_MISC_SIDE_BUS_ENA");
+        assert_eq!(clip_distances(0x44, 1 | vec0 | 1 << 24), Ok(1));
         named(1 << 25, "above bit 24");
         named(1 << 31, "above bit 24");
         // The one value captured: a clip and a cull distance 0, a vector
         // and the side bus.
         let seen = 0x0140_0101;
-        assert!(clip_distances(0x44, seen).unwrap_err().contains("CULL_DIST_ENA"));
+        assert_eq!(clip_distances(0x44, seen), Ok(1));
     }
 
     #[test]
@@ -2535,7 +2563,7 @@ mod tests {
     fn input_elements_with_values_are_refused_by_their_word() {
         let packet = graphics_packet(false, 0, &[]);
         let at = |word: usize| S_BLOCK + 17 + 4 * word;
-        for (word, field) in [(0, "word 0"), (2, "word 2"), (4, "word 4"), (5, "word 5")] {
+        for (word, field) in [(2, "word 2"), (4, "word 4"), (5, "word 5")] {
             let mut s = state_piece(&ELEMENTS);
             put(&mut s, at(word), 1);
             let reason = Graphics::parse(&packet, &s, false).unwrap_err();
@@ -2596,9 +2624,9 @@ mod tests {
         );
         assert!(refused(&|s| s[S_TOPOLOGY] = 2), "lines");
         assert!(refused(&|s| put(s, S_SAMPLES, 4)), "multisampling");
-        // The element's first word after its name (index, slot, class or
-        // step rate: all must be zero).
-        assert!(refused(&|s| put(s, S_BLOCK + 8 + 9, 1)));
+        // The element's first word after its name (slot, class or step rate: all must be zero;
+        // the index, word 0, may hold a value).
+        assert!(refused(&|s| put(s, S_BLOCK + 8 + 9 + 8, 1)));
         // An empty layout is one.
         assert!(Graphics::parse(&packet, &state_piece(&[]), false).is_ok());
     }

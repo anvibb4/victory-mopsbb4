@@ -356,11 +356,57 @@ fn other_stages(rest: &[u64; 20]) -> Result<(), Refusal> {
     Err(why)
 }
 
+/// (mopsbb4) For the first 6 descriptions with an extra stage: the lengths of
+/// every slot and the first words of each metadata piece and of the extra
+/// code, to tell which stage kinds the slots hold.
+fn dump_extra(d: &GraphicsDesc) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) >= 6 {
+        return;
+    }
+    let words = |at: u64, n: usize| -> String {
+        let mut b = vec![0u8; 4 * n];
+        if at < 0x10000 || crate::host::read_there(at as *const u8, &mut b) < b.len() {
+            return "-".into();
+        }
+        b.chunks_exact(4)
+            .map(|c| format!("{:x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let mut text = format!(
+        "vertex code {:#x} meta {:#x} [{}]; pixel code {:#x} meta {:#x} [{}]",
+        d.vertex_code.len,
+        d.vertex_metadata.len,
+        words(d.vertex_metadata.address, 12),
+        d.pixel_code.len,
+        d.pixel_metadata.len,
+        words(d.pixel_metadata.address, 12),
+    );
+    for slot in 0..5 {
+        let w = &d.rest[slot * 4..slot * 4 + 4];
+        if w.iter().any(|&v| v != 0) {
+            text += &format!(
+                "; extra {slot}: code {:#x} [{}] meta {:#x} [{}]",
+                w[1],
+                words(w[0], 8),
+                w[3],
+                words(w[2], 24)
+            );
+        }
+    }
+    tracing::warn!("(mopsbb4) a description with an extra stage: {text}");
+}
+
 /// The containers of the stages `d` describes, vertex first, and the
 /// pipeline's state.
 fn graphics_parts(
     d: &GraphicsDesc,
 ) -> Result<(Vec<(&'static str, Vec<u8>)>, GraphicsState), Refusal> {
+    if d.rest.iter().any(|&w| w != 0) {
+        dump_extra(d);
+    }
     other_stages(&d.rest)?;
     // A pixel stage is there whole or not at all.
     let pixel = [d.pixel_code, d.pixel_metadata];
@@ -527,7 +573,7 @@ fn state_of(g: &Graphics) -> Result<GraphicsState, Refusal> {
         .zip(&s.names)
         .map(|(e, name)| D3D12_INPUT_ELEMENT_DESC {
             SemanticName: PCSTR(name.as_ptr().cast()),
-            SemanticIndex: 0,
+            SemanticIndex: e.index,
             Format: DXGI_FORMAT(crate::resource::pc_format(e.format) as i32),
             InputSlot: 0,
             AlignedByteOffset: e.offset,
@@ -582,6 +628,12 @@ fn state_of(g: &Graphics) -> Result<GraphicsState, Refusal> {
         // inverse, destination alpha and its inverse, destination colour
         // and its inverse, source alpha saturated
         0..=10 => Some(D3D12_BLEND(v as i32 + 1)),
+        // (mopsbb4) dual-source: BLEND_SRC1_COLOR, INV_SRC1_COLOR,
+        // SRC1_ALPHA, INV_SRC1_ALPHA (the pixel program's second export)
+        15 => Some(D3D12_BLEND_SRC1_COLOR),
+        16 => Some(D3D12_BLEND_INV_SRC1_COLOR),
+        17 => Some(D3D12_BLEND_SRC1_ALPHA),
+        18 => Some(D3D12_BLEND_INV_SRC1_ALPHA),
         _ => None,
     };
     // The alpha channel has no colour to blend with: the hardware reads a
@@ -595,6 +647,8 @@ fn state_of(g: &Graphics) -> Result<GraphicsState, Refusal> {
             D3D12_BLEND_INV_SRC_COLOR => D3D12_BLEND_INV_SRC_ALPHA,
             D3D12_BLEND_DEST_COLOR => D3D12_BLEND_DEST_ALPHA,
             D3D12_BLEND_INV_DEST_COLOR => D3D12_BLEND_INV_DEST_ALPHA,
+            D3D12_BLEND_SRC1_COLOR => D3D12_BLEND_SRC1_ALPHA,
+            D3D12_BLEND_INV_SRC1_COLOR => D3D12_BLEND_INV_SRC1_ALPHA,
             other => other,
         })
     };
@@ -682,6 +736,22 @@ fn state_of(g: &Graphics) -> Result<GraphicsState, Refusal> {
         }
     };
     s.rasterizer.FrontCounterClockwise = (raster & 4 == 0).into();
+    // (mopsbb4) The polygon offset (POLY_OFFSET_FRONT/BACK_ENABLE are set in
+    // every call): the clamp as it is, the slope scale over 16 (the console
+    // driver writes it times 16, as radeonsi does), and the constant offset in
+    // the depth format's units (radeonsi writes it times 4 for 16-bit depth,
+    // times 2 for 24-bit, as is for float).
+    {
+        let [clamp, scale, offset] = r.poly_offset.map(f32::from_bits);
+        let units = match g.depth_format {
+            55 => offset / 4.0,      // D16_UNORM
+            45 | 44 => offset / 2.0, // D24_UNORM_S8_UINT and its typeless
+            _ => offset,
+        };
+        s.rasterizer.DepthBiasClamp = clamp;
+        s.rasterizer.SlopeScaledDepthBias = scale / 16.0;
+        s.rasterizer.DepthBias = units.round() as i32;
+    }
     // PA_CL_CLIP_CNTL: the D3D clip space, with or without the depth clip
     // (near and far together).
     s.rasterizer.DepthClipEnable = match r.pa_cl_clip_cntl {

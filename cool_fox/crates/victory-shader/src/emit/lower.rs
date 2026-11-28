@@ -1200,6 +1200,16 @@ thread_local! {
     pub(super) static TEST_HOST_WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
+/// (From Kemerd) Whether `native` was made from loose pieces ([`Lower::made_from_pieces`]),
+/// asked before a [`Lower`] exists.
+fn from_pieces(native: &NativeProgram) -> bool {
+    let range = crate::native::VERTEX_BUFFERS >> 8;
+    native
+        .layout
+        .iter()
+        .any(|p| matches!(p.root, RootType::Other(code) if code >> 8 == range))
+}
+
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
     // A scalar select uses the condition of the whole guest wave, even
     // when the preceding mask operation has no scalar-dword consumers.
@@ -2526,6 +2536,13 @@ impl<'a> Lower<'a> {
                     None if n >= crate::ir::PARKED => Val::I32(self.s.m.i32(0)),
                     // No wave overlaps this one (see `ordered_section`).
                     None if self.pops_collision(v) => Val::I32(self.s.m.i32(0)),
+                    // (From Kemerd) VCC is undefined at wave launch: only for
+                    // a program made from pieces it reads as zero.
+                    None if self.made_from_pieces()
+                        && (n == crate::ir::VCC || n == crate::ir::VCC + 1) =>
+                    {
+                        Val::I32(self.s.m.i32(0))
+                    }
                     None => Val::Missing("a hardware SGPR input"),
                 },
                 Reg::Scc => Val::Missing("SCC on entry"),
@@ -2606,6 +2623,7 @@ impl<'a> Lower<'a> {
                 let k24 = self.s.m.i32(24);
                 return Val::I32(self.s.m.bin(self.s.entry, Bin::Shl, w, k24));
             }
+            Input::FixedPosition if self.made_from_pieces() => return self.fixed_position(),
             _ => return Val::Missing("a pixel system input"),
         };
         let free = self
@@ -6167,6 +6185,16 @@ impl<'a> Lower<'a> {
         }
         if self.scalar.get(&site).is_some_and(|a| a.param == MEMORY) {
             return self.memory_smem(inst);
+        }
+        if self.scalar.get(&site).is_some_and(|a| self.vertex_table(a.param)) {
+            // (From Kemerd) A vertex buffer's descriptor: the fetches through
+            // it read the host's input layout (`vertex_fetch`), and its dwords
+            // have no value here.
+            for &(_, v) in &inst.writes {
+                self.vals.insert(v, Val::Missing("a vertex buffer's descriptor read as data"));
+                self.stale.insert(v);
+            }
+            return Ok(());
         }
         let Some(rest) = name.strip_prefix("s_buffer_load_dword") else {
             return self.descriptor_data(inst, site);
@@ -11629,6 +11657,14 @@ impl<'a> Lower<'a> {
         let site = (b, i);
         let guard = self.guard(b, i)?;
         let c = self.cur;
+        // (From Kemerd) Through a vertex buffer's descriptor: one of the
+        // program's own vertex fetches.
+        if let Some(&src) = self.descriptors.get(&(site, false))
+            && let Some((param, byte)) = self.entry(src)
+            && self.vertex_table(param)
+        {
+            return self.vertex_fetch(inst, byte, guard);
+        }
         let store = name.starts_with("buffer_store_");
         // DXIL atomic operations: add, and, or, xor, signed and unsigned
         // min and max, exchange; compare-exchange apart.
@@ -12134,14 +12170,188 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    // (From Kemerd/VIctory-NVIDIA-RT) programs made from loose pieces.
+
+    /// Whether the program was made from loose pieces ([`crate::pieces`])
+    /// and not passed by a title in a container. Those programs carry a
+    /// layout entry whose `RootType::Other` code is in the 0x200 range (the
+    /// vertex buffer table, [`crate::native::VERTEX_BUFFERS`], is the
+    /// first); a title's programs never do, the codes the host computes
+    /// for them lie in the 0x100 range. What the pieces added to the
+    /// translation is taken only where this holds, so a title's shaders
+    /// translate as they did before the pieces existed.
+    fn made_from_pieces(&self) -> bool {
+        from_pieces(self.x.native)
+    }
+
+    /// Whether layout entry `param` is the table of vertex buffer
+    /// descriptors of a program that fetches its own attributes.
+    fn vertex_table(&self, param: usize) -> bool {
+        let entry = self.x.native.layout.get(param);
+        entry.is_some_and(|p| p.root == RootType::Other(crate::native::VERTEX_BUFFERS))
+    }
+
+    /// A vertex program's own fetch of an attribute: a buffer load through
+    /// the descriptor at byte `entry` of the vertex buffer table (16 bytes
+    /// a slot), at the vertex index and a constant byte of the vertex. It
+    /// becomes a read of the input signature, so the host's input assembler
+    /// fetches (and adds the base vertex, as the code does with s2).
+    ///
+    /// Only the forms seen are taken: whole dwords of a 32-bit float
+    /// element, and an `R8G8B8A8_UNORM` element through a typed load of
+    /// that format or of one of its bytes. Anything else is refused: a
+    /// fetch that reads what the element does not hold would draw wrong.
+    fn vertex_fetch(&mut self, inst: &Inst, entry: u32, guard: Option<V>) -> Result<(), Why> {
+        let Fields::Buffer {
+            data,
+            addr,
+            soffset,
+            offset,
+            offen,
+            idxen,
+            format,
+            lds,
+            tfe,
+            ..
+        } = &inst.fields
+        else {
+            unreachable!()
+        };
+        let name = inst.name();
+        let plain = matches!(soffset, Operand::Scalar { code: NULL, .. } | Operand::Const(128));
+        if !*idxen || *offen || !plain || *lds || *tfe || !entry.is_multiple_of(16) {
+            return Err("a vertex fetch that is not by vertex index at a constant byte");
+        }
+        // The index must be the vertex's own: v0 as it arrives plus s2 as
+        // it arrives (the base vertex), which is what the host adds too.
+        let Operand::Vector { reg: areg, .. } = *addr else {
+            return Err("a buffer address");
+        };
+        let index = inst.read(Reg::V(areg)).ok_or("a buffer address")?;
+        let p = self.x.p;
+        let arrives = |reg: Reg| p.inputs.iter().find(|i| i.0 == reg).map(|i| i.1);
+        let own = p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            i.name() == "v_add_nc_u32"
+                && i.writes.iter().any(|w| w.1 == index)
+                && i.read(Reg::S(2)).is_some_and(|v| Some(v) == arrives(Reg::S(2)))
+                && i.read(Reg::V(0)).is_some_and(|v| Some(v) == arrives(Reg::V(0)))
+                && matches!(&i.fields, Fields::Valu(f) if f.src.len() == 2
+                    && f.sdwa.is_none()
+                    && f.dpp.is_none()
+                    && f.src.iter().any(|s| matches!(s, Operand::Scalar { code: 2, .. }))
+                    && f.src.iter().any(|s| matches!(s, Operand::Vector { reg: 0, .. })))
+        });
+        if !own {
+            return Err("a vertex fetch at an index that is not the vertex's own");
+        }
+        // The element of the input layout that holds the byte.
+        let StageIo::Vs { fetch, .. } = &self.x.native.io else {
+            return Err("a vertex fetch outside a vertex program");
+        };
+        let (slot, byte) = (entry / 16, u32::from(*offset));
+        let e = fetch
+            .iter()
+            .find(|e| e.slot == slot && byte >= e.offset && byte - e.offset < e.bytes)
+            .ok_or("a vertex fetch outside the elements whose format is handled")?;
+        let within = byte - e.offset;
+        let channels = crate::pieces::element_shape(e.format).map_or(0, |s| u32::from(s.1));
+        // The first channel read and how many, by the load and the format.
+        let dwords = match name {
+            "buffer_load_dword" => Some(1),
+            "buffer_load_dwordx2" => Some(2),
+            "buffer_load_dwordx3" => Some(3),
+            "buffer_load_dwordx4" => Some(4),
+            _ => None,
+        };
+        let typed = match name.strip_prefix("tbuffer_load_format_") {
+            Some("x") => Some(1),
+            Some("xy") => Some(2),
+            Some("xyz") => Some(3),
+            Some("xyzw") => Some(4),
+            _ => None,
+        };
+        let bytes = e.format == crate::pieces::R8G8B8A8_UNORM;
+        let (first, count) = match (dwords, typed, format.and_then(|f| buffer_format(f))) {
+            // Whole dwords of a float element.
+            (Some(n), None, None) if !bytes && within.is_multiple_of(4) => (within / 4, n),
+            // All four bytes as normalized values, or some of the first.
+            (None, Some(n), Some((&[8, 8, 8, 8], Numeric::Unorm))) if bytes && within == 0 => (0, n),
+            // One byte as a normalized value.
+            (None, Some(1), Some((&[8], Numeric::Unorm))) if bytes => (within, 1),
+            _ => return Err("a vertex fetch of a form or format that is not handled"),
+        };
+        if first + count > channels {
+            return Err("a vertex fetch past its element");
+        }
+        let Some(Operand::Vector { reg, .. }) = *data else {
+            return Err("a buffer result");
+        };
+        for k in 0..count {
+            let (id, col) = self
+                .find_input(e.row, (first + k) as u8)
+                .ok_or("a vertex input the signature lacks")?;
+            // (float elements arrive as their bits, normalized ones as the
+            // float the typed load gives)
+            let x = match self.load_input(id, col) {
+                Val::I32(x) => x,
+                Val::Bit(x) => self.s.m.cast(self.cur, Cast::ZExt, x, self.s.t.i32),
+                Val::Missing(w) => return Err(w),
+            };
+            self.write(inst, Reg::V(reg + k as u8), x, guard);
+        }
+        Ok(())
+    }
+
+
+    /// The fixed-point position (SPI_PS_INPUT_ADDR bit 15): the pixel's integer x in bits
+    /// 0-15 and y in bits 16-31. The floor of SV_Position's x and y is that pixel, at the
+    /// centre, a sample or the centroid alike; coordinates are never negative, so the
+    /// conversion to unsigned is the floor.
+    fn fixed_position(&mut self) -> Val {
+        let Some(id) = self.s.inputs.iter().position(|e| e.kind == 3) else {
+            return Val::Missing("a pixel system input the signature lacks");
+        };
+        let entry = self.s.entry;
+        let mut half = [None; 2];
+        for c in 0..2u8 {
+            let Val::I32(bits) = self.load_input(id, c) else {
+                return Val::Missing("a 16-bit input");
+            };
+            let f = self.s.m.cast(entry, Cast::Bitcast, bits, self.s.t.f32);
+            let n = self.s.m.cast(entry, Cast::FpToUi, f, self.s.t.i32);
+            let k = self.s.m.i32(0xFFFF);
+            half[usize::from(c)] = Some(self.s.m.bin(entry, Bin::And, n, k));
+        }
+        let (Some(x), Some(y)) = (half[0], half[1]) else {
+            return Val::Missing("a 16-bit input");
+        };
+        let k16 = self.s.m.i32(16);
+        let y = self.s.m.bin(entry, Bin::Shl, y, k16);
+        Val::I32(self.s.m.bin(entry, Bin::Or, x, y))
+    }
+
     fn export(&mut self, b: usize, i: usize) -> Result<(), Why> {
         let e = *self
             .exports
             .get(&(b, i))
             .ok_or("an export I/O raising did not see")?;
-        if e.compressed {
-            return Err("a compressed export");
-        }
+        // (From Kemerd) A compressed export holds two 16-bit values in each
+        // of its two dwords: channel c in half c % 2 of dword c / 2. It is
+        // taken apart for a render target the signature declares as 16-bit
+        // floats or integers, only in a program made from loose pieces.
+        let packed = match e.target {
+            Target::Color(n) if e.compressed && self.made_from_pieces() => {
+                let declared = self.s.outputs.iter().any(|o| {
+                    o.kind == 16 && o.row == Some(u32::from(n)) && o.half && matches!(o.comp, 4 | 5 | 9)
+                });
+                if !declared {
+                    return Err("a compressed export");
+                }
+                true
+            }
+            _ if e.compressed => return Err("a compressed export"),
+            _ => false,
+        };
         let guard = self.guard(b, i)?;
         let mesh = self.s.mesh.is_some();
         let c = self.cur;
@@ -12219,6 +12429,17 @@ impl<'a> Lower<'a> {
             };
             if halves.is_some() {
                 break;
+            }
+            if packed {
+                // (the element is all four channels of its register)
+                if let Target::Color(n) = e.target
+                    && let Some(id) = outputs.iter().position(|o| {
+                        o.kind == 16 && o.row == Some(u32::from(n)) && ch >= o.col && ch < o.col + o.cols
+                    })
+                {
+                    stores.push((id, ch - outputs[id].col, value, Some(ch % 2 == 1)));
+                }
+                continue;
             }
             let found = match e.target {
                 Target::Color(n) => outputs
@@ -12321,7 +12542,28 @@ impl<'a> Lower<'a> {
         };
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
-            if let Some(high) = half {
+            let comp = elements(self, primitive)[id].comp;
+            if let Some(high) = half
+                && packed
+                && matches!(comp, 4 | 5)
+            {
+                // (From Kemerd) A half of a compressed export under a 16-bit
+                // integer format, declared a 32-bit integer on the host.
+                let c = self.cur;
+                let k16 = self.s.m.i32(16);
+                x = match (comp, high) {
+                    (5, true) => self.s.m.bin(c, Bin::LShr, x, k16),
+                    (5, false) => {
+                        let mask = self.s.m.i32(0xffff);
+                        self.s.m.bin(c, Bin::And, x, mask)
+                    }
+                    (_, true) => self.s.m.bin(c, Bin::AShr, x, k16),
+                    (_, false) => {
+                        let up = self.s.m.bin(c, Bin::Shl, x, k16);
+                        self.s.m.bin(c, Bin::AShr, up, k16)
+                    }
+                };
+            } else if let Some(high) = half {
                 // An f16 half, declared a 32-bit float on the host.
                 let c = self.cur;
                 if high {
