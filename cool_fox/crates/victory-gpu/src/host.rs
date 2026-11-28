@@ -1248,7 +1248,9 @@ const BATCHES: u32 = 8;
 
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
-    allocator: ID3D12CommandAllocator,
+    /// (mopsbb4) Swapped for a reset one at each reset with
+    /// `VICTORY_RESET_ASIDE` ([`aside_reset`]).
+    allocator: Mutex<ID3D12CommandAllocator>,
     pub(crate) list: ID3D12GraphicsCommandList,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
@@ -2422,6 +2424,74 @@ impl Drop for Deferred {
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
     }
+}
+
+/// (mopsbb4) `VICTORY_RESET_ASIDE=1` (default off): a host list's reset, on the
+/// title's thread, takes a reset allocator from a pool and leaves letting go of
+/// the old steps and resetting the old allocator to a thread of its own. The
+/// resets were 466 a frame and 12.8 ms of the title's time (half each).
+pub(crate) fn aside_reset() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RESET_ASIDE").is_some_and(|v| v == "1"))
+}
+
+/// Something to let go of on the aside thread. The D3D12 objects in it are
+/// free-threaded.
+#[allow(dead_code)]
+struct LetGo(Box<dyn std::any::Any>);
+// SAFETY: what is sent is only dropped there (and allocators reset), which
+// D3D12's objects and the steps' own types allow on any thread.
+unsafe impl Send for LetGo {}
+
+/// Allocators reset and ready, at most [`POOLED`].
+static ALLOCATOR_POOL: Mutex<Vec<AllocatorSend>> = Mutex::new(Vec::new());
+const POOLED: usize = 128;
+struct AllocatorSend(ID3D12CommandAllocator);
+// SAFETY: as [`LetGo`].
+unsafe impl Send for AllocatorSend {}
+
+/// An allocator a list let go of: reset and pooled when dropped.
+struct UsedAllocator(Option<ID3D12CommandAllocator>);
+impl Drop for UsedAllocator {
+    fn drop(&mut self) {
+        if let Some(a) = self.0.take() {
+            // SAFETY: no list records into it and the card is done with it.
+            if unsafe { a.Reset() }.is_ok() {
+                let mut pool = ALLOCATOR_POOL.lock().unwrap_or_else(|e| e.into_inner());
+                if pool.len() < POOLED {
+                    pool.push(AllocatorSend(a));
+                }
+            }
+        }
+    }
+}
+
+/// A reset allocator: from the pool, else a new one.
+fn fresh_allocator() -> Option<ID3D12CommandAllocator> {
+    if let Some(a) = ALLOCATOR_POOL.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+        return Some(a.0);
+    }
+    let host = host()?;
+    // SAFETY: plain object creation.
+    unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.ok()
+}
+
+/// Lets go of `x` on the aside thread (made on first use).
+fn aside_drop(x: Box<dyn std::any::Any>) {
+    static TX: OnceLock<Mutex<std::sync::mpsc::Sender<LetGo>>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<LetGo>();
+        std::thread::Builder::new()
+            .name("victory list reset aside".into())
+            .spawn(move || {
+                for item in rx {
+                    drop(item);
+                }
+            })
+            .expect("the aside thread");
+        Mutex::new(tx)
+    });
+    let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(LetGo(x));
 }
 
 /// Whether a queue's submissions go to the card without a wait for each
@@ -4205,7 +4275,7 @@ impl Host {
                 );
             }
             Ok(HostList {
-                allocator,
+                allocator: Mutex::new(allocator),
                 list,
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
@@ -6454,7 +6524,14 @@ impl HostList {
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.deferred() = Deferred::default();
+        if aside_reset() {
+            // (mopsbb4) the steps go on the thread of their own: letting go
+            // of them (resources, objects, chunks) is not the title's time
+            let old = std::mem::take(&mut *self.deferred());
+            aside_drop(Box::new(old));
+        } else {
+            *self.deferred() = Deferred::default();
+        }
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -6471,17 +6548,38 @@ impl HostList {
                 give_chunks(std::mem::take(&mut scratch.chunks));
             }
         }
+        #[cfg(feature = "diagnostics")]
+        let dropped = started.elapsed().as_nanos() as u64;
+        #[cfg(feature = "diagnostics")]
+        {
+            RESET_PARTS[0].fetch_add(dropped, Ordering::Relaxed);
+            RESET_PARTS[2].fetch_add(1, Ordering::Relaxed);
+        }
         // SAFETY: the list is not executing.
         let reset = unsafe {
-            self.allocator
-                .Reset()
-                .and_then(|()| self.list.Reset(&self.allocator, None))
+            let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+            match aside_reset().then(|| fresh_allocator()).flatten() {
+                // (mopsbb4) a reset allocator from the pool; the old one is
+                // reset on the thread of its own (the card is done with it:
+                // every submission of the list finished) and goes back
+                Some(fresh) => {
+                    let old = std::mem::replace(&mut *allocator, fresh);
+                    let r = self.list.Reset(&*allocator, None);
+                    aside_drop(Box::new(UsedAllocator(Some(old))));
+                    r
+                }
+                None => allocator.Reset().and_then(|()| self.list.Reset(&*allocator, None)),
+            }
         };
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
         }
         #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
+        {
+            let all = started.elapsed().as_nanos() as u64;
+            RESET_PARTS[1].fetch_add(all.saturating_sub(dropped), Ordering::Relaxed);
+            crate::copystat::add(crate::copystat::C::ResetNs, all);
+        }
     }
 
     /// Something changed in this list that bringing a draw's textures and
@@ -7663,6 +7761,11 @@ static FLUSH_PARTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atom
 #[cfg(feature = "diagnostics")]
 static WIDE_PARTS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
+/// (mopsbb4, diagnostics) Inside `HostList::reset`: ns letting go of the
+/// list's steps and tables, ns in the allocator's and list's `Reset`, resets.
+#[cfg(feature = "diagnostics")]
+pub(crate) static RESET_PARTS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 #[cfg(feature = "diagnostics")]
 static FRONT_PARTS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
@@ -7703,6 +7806,11 @@ fn split_line(frames: f64) {
     let fp: Vec<f64> = FLUSH_PARTS.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     let fr: Vec<f64> = FRONT_PARTS.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     let wp: Vec<f64> = WIDE_PARTS.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let rp: Vec<f64> = RESET_PARTS.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    tracing::info!(
+        "(mopsbb4) list resets per frame: {:.0} resets, letting go of steps and tables {:.2} ms, the allocator and list Reset {:.2} ms",
+        rp[2], rp[0] / 1e6, rp[1] / 1e6
+    );
     tracing::info!(
         "(mopsbb4) wide pass per frame, all threads: telling apart {:.2} ms ({:.0} with nothing new), updating {:.2} ms ({:.0} updated), textures {:.2} ms",
         wp[0] / 1e6, wp[1], wp[2] / 1e6, wp[3], wp[4] / 1e6
