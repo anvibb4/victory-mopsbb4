@@ -1480,7 +1480,33 @@ impl State {
     }
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
+    /// (From KLBF Lab) As [`State::prepare_for_once`], with a depth plane used
+    /// before its pass given its twin's contents first (`VICTORY_PLANE_NOW`).
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        let done = self.prepare_for_once(list, indexed, mesh);
+        if done && self.planes_due(list) {
+            return self.prepare_for_once(list, indexed, mesh);
+        }
+        done
+    }
+
+    /// (From KLBF Lab, `VICTORY_PLANE_NOW=1`) After a bind: the passes of depth
+    /// planes this draw or dispatch uses before their pass are recorded now and
+    /// the title's state set again: true then, and the caller binds anew.
+    fn planes_due(&mut self, list: &HostList) -> bool {
+        if !crate::host::plane_now() {
+            return false;
+        }
+        let late = list.take_plane_late();
+        if late.is_empty() {
+            return false;
+        }
+        list.planes_now(&late);
+        self.replay(list);
+        true
+    }
+
+    fn prepare_for_once(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
@@ -3205,7 +3231,7 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
-        if !self.bind(list, p, true) {
+        if !self.bind(list, p, true) || (self.planes_due(list) && !self.bind(list, p, true)) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
@@ -4460,7 +4486,7 @@ impl State {
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
-            DISPATCH => self.bind(list, p, true),
+            DISPATCH => self.bind(list, p, true) && (!self.planes_due(list) || self.bind(list, p, true)),
             _ => false,
         };
         if !ran {

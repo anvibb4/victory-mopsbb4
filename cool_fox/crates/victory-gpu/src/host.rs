@@ -1265,6 +1265,10 @@ pub(crate) struct HostList {
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
+    /// (From KLBF Lab / Fox T) Depth planes used since the last draw or
+    /// dispatch before the pass that gives them their twin's contents: with
+    /// `VICTORY_PLANE_NOW=1` that pass is recorded at once ([`HostList::planes_now`]).
+    plane_late: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>)>>,
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]). Held in
     /// a [`PreludeSlot`] so that when the list is dropped its prelude goes
@@ -4207,6 +4211,7 @@ impl Host {
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
+                plane_late: Mutex::default(),
                 prelude,
                 pipelines,
                 #[cfg(feature = "diagnostics")]
@@ -6625,8 +6630,15 @@ impl HostList {
         // the plane as it was; the pass runs when the list closes
         // (`twins_to_depth`). Counted.
         if copy && !colour && twin.plane.is_some() {
-            u.late = true;
             crate::resource::PLANES[2].fetch_add(1, Ordering::Relaxed);
+            // (From KLBF Lab / Fox T, `VICTORY_PLANE_NOW`) The pass is recorded
+            // before the draw that uses the plane (`crate::draw`), not when the
+            // list closes.
+            if plane_now() {
+                self.plane_late.lock().unwrap_or_else(|e| e.into_inner()).push((depth.clone(), twin.clone()));
+            } else {
+                u.late = true;
+            }
         }
         drop(twins);
         if copy {
@@ -6639,6 +6651,23 @@ impl HostList {
             self.settle(plane, UNORDERED_ACCESS);
         }
         true
+    }
+
+    /// (From KLBF Lab) The depth planes used before their pass since the last call.
+    pub(crate) fn take_plane_late(&self) -> Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>)> {
+        let mut late = self.plane_late.lock().unwrap_or_else(|e| e.into_inner());
+        if late.is_empty() { Vec::new() } else { std::mem::take(&mut *late) }
+    }
+
+    /// (From KLBF Lab, `VICTORY_PLANE_NOW=1`) Records now the pass that draws each
+    /// plane's twin into the plane (`pass_plane`), which before ran when the
+    /// list closed: the caller sets the title's state on the list again
+    /// (`crate::draw::State::replay`) and binds anew before its draw.
+    pub(crate) fn planes_now(&self, late: &[(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>)]) {
+        for (depth, twin) in late {
+            self.pass_plane(depth, twin);
+        }
+        self.changed_something();
     }
 
     /// Records the pass that draws the twin of the depth plane of `depth`
@@ -7636,6 +7665,15 @@ static WIDE_PARTS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomi
 
 #[cfg(feature = "diagnostics")]
 static FRONT_PARTS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// (From KLBF Lab / Fox T) `VICTORY_PLANE_NOW=1` (default off): a depth plane whose
+/// twin a list wrote is given the twin's contents before the draw or dispatch that
+/// next uses it, not when the list closes: such a use read the plane as it was
+/// (tiled lighting's class plane: blocky light on floors and the phone indoors).
+pub(crate) fn plane_now() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLANE_NOW").is_some_and(|v| v == "1"))
+}
 
 /// Counts into [`SPLIT`].
 #[cfg(feature = "diagnostics")]
