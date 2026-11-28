@@ -24,6 +24,7 @@
 #[cfg(windows)]
 mod console_insn;
 mod crash;
+mod hooks;
 pub mod prepare;
 pub(crate) mod publish;
 pub mod resolve;
