@@ -97,12 +97,15 @@ Every change is behind an environment switch, set in the launchers.
 open in place), `VICTORY_RESET_ASIDE`, `VICTORY_WIDE_CHUNK` (trustno1 #126), `VICTORY_REFRESH_LOCKLESS`
 (trustno1 #59, slower here), `VICTORY_PLANE_NOW`, `VICTORY_WINDOW_SHARE`, the `mimalloc` feature
 (same speed, 1.5 GB more working set), render scale 0.5, renaming `victory.exe` (helps RTX 40 cards).
-`VICTORY_PIPELINE_PIECES` (pipelines the title makes from loose pieces, from Kemerd, extended here to
-~10,000 pipelines made instead of 1).
+`VICTORY_PIPELINE_PIECES` (pipelines the title makes from loose pieces, from Kemerd, extended here: NGG mesh
+programs from the extra slot, `VICTORY_PIECES_MESH`, and mesh and compute pipelines taken from the title's own
+containers in the pipeline book by program hash, `VICTORY_PIECES_STOCK`; 13,000+ pipelines made, picture clean,
+but no visible gain, so off).
 
 ## Known problems
-- **Black sand near the camera on beaches.** The near ground is drawn by NGG primitive shaders the title
-  passes as loose pieces; making those needs a mesh-shader path that does not exist yet.
+- ~~Black sand near the camera on beaches~~: **fixed** with ports of trustno1-coder/VIctory-NVIDIA #996 (the
+  console gives mesh dispatches only X; `(X, 0, 0)` cancelled the terrain's draw) and #1183 (the terrain's
+  virtual-texture page table, a small unordered-access texture no list names, gets its host copy with its view).
 - Stretched triangles now and then; noisy reflections on glass, floors and the phone indoors by day.
 
 ## More
