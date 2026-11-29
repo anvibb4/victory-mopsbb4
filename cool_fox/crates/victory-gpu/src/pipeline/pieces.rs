@@ -425,8 +425,55 @@ fn graphics_parts(
 ) -> Result<(Vec<(&'static str, Vec<u8>)>, GraphicsState), Refusal> {
     if d.rest.iter().any(|&w| w != 0) {
         dump_extra(d);
+        // (mopsbb4) what such a pipeline draws into, and its packet and state
+        // piece whole for the first three: which pass the stage in the extra
+        // slot serves, and the registers a mesh stage would be made from
+        let (mut packet, mut state) = ([0u8; pieces::MAX_PACKET], [0u8; pieces::MAX_STATE]);
+        if let (Ok(pl), Ok(sl)) = (len(d.packet, pieces::MAX_PACKET), len(d.state, pieces::MAX_STATE))
+            && read(d.packet, &mut packet[..pl]).is_ok()
+            && read(d.state, &mut state[..sl]).is_ok()
+        {
+            let described = Graphics::describe(&packet[..pl], &state[..sl]);
+            let at = described.find("depth_format").unwrap_or(0);
+            let formats = described[at..].split(" element").next().unwrap_or("").to_owned();
+            tally("a stage in the extra slot", &formats);
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static DUMPED: AtomicU32 = AtomicU32::new(0);
+            if DUMPED.fetch_add(1, Ordering::Relaxed) < 24 {
+                let hex = |b: &[u8]| b.chunks(4).map(|c| format!("{:08x}", u32::from_le_bytes([c[0], *c.get(1).unwrap_or(&0), *c.get(2).unwrap_or(&0), *c.get(3).unwrap_or(&0)]))).collect::<Vec<_>>().join(" ");
+                tracing::warn!(
+                    "(mopsbb4) extra-slot pipeline {formats}: packet {pl:#x} [{}]; state {sl:#x} [{}]; registers {described}",
+                    hex(&packet[..pl]),
+                    hex(&state[..sl])
+                );
+            }
+        }
+    }
+    // (mopsbb4, `VICTORY_PIECES_MESH=1`) No vertex stage and one stage in the
+    // first extra slot: an NGG mesh program (the title's G-buffer, shadow and
+    // most world passes are made so). Its packet is a vertex packet with the GS
+    // block put in (`pieces::ngg_split`); the pipeline is mesh and pixel.
+    let no_vertex = [d.vertex_code, d.vertex_metadata].iter().all(|p| p.address == 0 && p.len == 0);
+    if mesh_asked() && no_vertex && d.rest[..4].iter().all(|&w| w != 0) && d.rest[4..].iter().all(|&w| w == 0) {
+        return mesh_parts(d);
     }
     other_stages(&d.rest)?;
+    // (mopsbb4) a few plain vertex pipelines' packets whole, to lay beside the
+    // extra-slot ones
+    {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static PLAIN: AtomicU32 = AtomicU32::new(0);
+        if PLAIN.fetch_add(1, Ordering::Relaxed) < 12 {
+            let (mut packet, mut state) = ([0u8; pieces::MAX_PACKET], [0u8; pieces::MAX_STATE]);
+            if let (Ok(pl), Ok(sl)) = (len(d.packet, pieces::MAX_PACKET), len(d.state, pieces::MAX_STATE))
+                && read(d.packet, &mut packet[..pl]).is_ok()
+                && read(d.state, &mut state[..sl]).is_ok()
+            {
+                let hex = |b: &[u8]| b.chunks(4).map(|c| format!("{:08x}", u32::from_le_bytes([c[0], *c.get(1).unwrap_or(&0), *c.get(2).unwrap_or(&0), *c.get(3).unwrap_or(&0)]))).collect::<Vec<_>>().join(" ");
+                tracing::warn!("(mopsbb4) plain pipeline: packet {pl:#x} [{}]; registers {}", hex(&packet[..pl]), Graphics::describe(&packet[..pl], &state[..sl]));
+            }
+        }
+    }
     // A pixel stage is there whole or not at all.
     let pixel = [d.pixel_code, d.pixel_metadata];
     let has_pixel = pixel.iter().any(|p| p.address != 0 || p.len != 0);
@@ -458,6 +505,40 @@ fn graphics_parts(
             "pixel",
             stage(d.pixel_code, d.pixel_metadata, Graphics::pixel)?,
         ));
+    }
+    Ok((stages, host))
+}
+
+/// (mopsbb4) `VICTORY_PIECES_MESH=1` (default off): pipelines whose stage is
+/// an NGG mesh program in the description's first extra slot are made too.
+fn mesh_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIECES_MESH").is_some_and(|v| v == "1"))
+}
+
+/// (mopsbb4) [`graphics_parts`] for an NGG mesh program in the first extra slot.
+fn mesh_parts(d: &GraphicsDesc) -> Result<(Vec<(&'static str, Vec<u8>)>, GraphicsState), Refusal> {
+    let pixel = [d.pixel_code, d.pixel_metadata];
+    let has_pixel = pixel.iter().any(|p| p.address != 0 || p.len != 0);
+    let (mut packet, mut state) = ([0u8; pieces::MAX_PACKET], [0u8; pieces::MAX_STATE]);
+    let packet = &mut packet[..len(d.packet, pieces::MAX_PACKET)?];
+    let state = &mut state[..len(d.state, pieces::MAX_STATE)?];
+    read(d.packet, packet)?;
+    read(d.state, state)?;
+    let (vertex_packet, regs) = pieces::ngg_split(packet)?;
+    let g = Graphics::parse(&vertex_packet, state, has_pixel).inspect_err(|why| unparsed(why, &vertex_packet, state))?;
+    if !g.elements.is_empty() {
+        return Err("an NGG pipeline with an input layout");
+    }
+    let mut host = state_of(&g)?;
+    host.inputs.clear();
+    host.names.clear();
+    let (code, metadata) = (Pair { address: d.rest[0], len: d.rest[1] }, Pair { address: d.rest[2], len: d.rest[3] });
+    let draft = g.mesh(&regs, len(code, pieces::MAX_CODE)?, len(metadata, pieces::MAX_METADATA)?)?;
+    let mut stages = vec![("mesh", filled(draft, code, metadata)?)];
+    if has_pixel {
+        let draft = g.pixel(len(d.pixel_code, pieces::MAX_CODE)?, len(d.pixel_metadata, pieces::MAX_METADATA)?)?;
+        stages.push(("pixel", filled(draft, d.pixel_code, d.pixel_metadata)?));
     }
     Ok((stages, host))
 }
@@ -506,6 +587,13 @@ pub(crate) fn graphics(
                         .map(|(e, n)| format!("{}{}:{}@{}", n.to_string_lossy(), e.SemanticIndex, e.Format.0, e.AlignedByteOffset))
                         .collect();
                     tracing::warn!(stage = s.stage, hash = %s.hash, inputs = %inputs.join(" "), "(mopsbb4) a stage of a pass into {formats} does not translate");
+                    // (mopsbb4, `VICTORY_PIECES_DUMP=<folder>`) the container, to
+                    // translate again outside the game (`victory translate`)
+                    if let Some(dir) = std::env::var_os("VICTORY_PIECES_DUMP") {
+                        let dir = std::path::PathBuf::from(dir);
+                        let _ = std::fs::create_dir_all(&dir);
+                        let _ = std::fs::write(dir.join(format!("{}-{}.vpcs", s.stage, s.hash)), &s.container);
+                    }
                 }
             }
         }

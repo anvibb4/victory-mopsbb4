@@ -286,6 +286,9 @@ pub const PIXEL_PIECES: u32 = 0x201;
 /// The same mark for a compute program made from loose pieces, which has no
 /// vertex buffer table either.
 pub const COMPUTE_PIECES: u32 = 0x202;
+/// (mopsbb4) The mark of a mesh program made from pieces (an NGG stage the
+/// title passes in a graphics description's extra slot), as [`PIXEL_PIECES`].
+pub const MESH_PIECES: u32 = 0x203;
 
 /// An element of the input layout that a vertex program fetches itself
 /// ([`VERTEX_BUFFERS`]): `bytes` bytes of each vertex of buffer `slot`, from

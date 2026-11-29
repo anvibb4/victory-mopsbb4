@@ -113,7 +113,7 @@ use std::ops::Range;
 use crate::ShaderError::{self, Malformed};
 use crate::dxbc::{FourCC, u16_at, u32_at};
 use crate::native::{
-    self, COMPUTE_PIECES, ComputeIo, HwStage, NativeProgram, PsInput, RecordRules, RootParam, RootType, StageIo,
+    self, COMPUTE_PIECES, ComputeIo, HwStage, MESH_PIECES, MeshIo, NativeProgram, PsInput, RecordRules, RootParam, RootType, StageIo,
     PIXEL_PIECES, Usage, VERTEX_BUFFERS, VsFetch, VsOutput,
 };
 
@@ -253,6 +253,8 @@ const RECORD: usize = 32;
 const COMPUTE: u8 = 0;
 const VERTEX: u8 = 1;
 const PIXEL: u8 = 2;
+/// (mopsbb4) A mesh program: the NGG stage of a graphics description's extra slot.
+const MESH: u8 = 3;
 const WAVE32: u8 = 1;
 /// (metadata tag, where its records start, code bytes it does not count)
 const COMPUTE_METADATA: (u32, usize, usize) = (0x403, 0x18, 0);
@@ -448,6 +450,66 @@ fn sizes(code: usize, metadata: usize, records: usize) -> Result<(), Refusal> {
         return Err("a metadata piece that is not a header and whole records");
     }
     Ok(())
+}
+
+/// (mopsbb4) What a mesh program takes from an NGG graphics packet's GS block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MeshRegs {
+    /// `SPI_SHADER_PGM_RSRC1_GS`, `_RSRC2_GS`.
+    pub rsrc1: u32,
+    pub rsrc2: u32,
+    /// `VGT_GS_MAX_VERT_OUT`, `GE_MAX_OUTPUT_PER_SUBGROUP` (as maximum
+    /// vertices and primitives of a group: 128 and 128 in every call seen).
+    pub max_vertices: u32,
+    pub max_primitives: u32,
+    /// `VGT_GS_OUT_PRIM_TYPE` (2: triangles).
+    pub prim_type: u32,
+}
+
+/// (mopsbb4) The size of an NGG packet's block from +0x1c, and of the GS block
+/// it has more than a vertex packet's, at +0x58.
+const NGG_FIXED: u16 = 0x170;
+const NGG_BLOCK: usize = 0x54;
+const NGG_AT: usize = 0x58;
+
+/// (mopsbb4) An NGG graphics packet (a mesh stage in the description's extra
+/// slot) as the vertex packet [`Graphics::parse`] reads, and its GS block.
+/// Laid side by side, the two are the same but for 21 dwords at +0x58: the
+/// fixed block is 0x170 bytes long instead of 0x11c, and every register
+/// after +0x58 sits 0x54 bytes later (`CB_COLOR_CONTROL` at +0xd0,
+/// `PA_SU_SC_MODE_CNTL` at +0xf4, the target mask at +0xcc...). In the block,
+/// as seen in two dozen packets: +0x60 `SPI_SHADER_PGM_RSRC1_GS`, +0x64
+/// `_RSRC2_GS` (16 user SGPRs), +0x70 `VGT_GS_ONCHIP_CNTL` (0x20040080: 128
+/// vertices and primitives a subgroup), +0x74 and +0x78 128 and 128, +0x88 2.
+/// The GS program's registers go where the vertex program's are.
+pub fn ngg_split(packet: &[u8]) -> Result<(Vec<u8>, MeshRegs), Refusal> {
+    if u16_at(packet, G_FIXED_SIZE) != Ok(NGG_FIXED) || packet.len() < NGG_AT + NGG_BLOCK + G_SECOND - G_FIXED_SIZE {
+        return Err("an NGG packet of an unknown shape");
+    }
+    let word = |at: usize| u32_at(packet, at).unwrap_or(0);
+    let regs = MeshRegs {
+        rsrc1: word(0x60),
+        rsrc2: word(0x64),
+        max_vertices: word(0x74),
+        max_primitives: word(0x78),
+        prim_type: word(0x88),
+    };
+    if word(0x70) != 0x2004_0080 {
+        return Err("an NGG packet whose VGT_GS_ONCHIP_CNTL is not the one seen");
+    }
+    if !(1..=256).contains(&regs.max_vertices) || !(1..=256).contains(&regs.max_primitives) {
+        return Err("an NGG packet with implausible group limits");
+    }
+    if regs.prim_type != 2 {
+        return Err("an NGG packet whose primitives are not triangles");
+    }
+    let mut out = Vec::with_capacity(packet.len() - NGG_BLOCK);
+    out.extend_from_slice(&packet[..NGG_AT]);
+    out.extend_from_slice(&packet[NGG_AT + NGG_BLOCK..]);
+    out[G_FIXED_SIZE..G_FIXED_SIZE + 2].copy_from_slice(&G_FIXED.to_le_bytes());
+    out[G_RSRC1_VS..G_RSRC1_VS + 4].copy_from_slice(&regs.rsrc1.to_le_bytes());
+    out[G_RSRC2_VS..G_RSRC2_VS + 4].copy_from_slice(&regs.rsrc2.to_le_bytes());
+    Ok((out, regs))
 }
 
 /// The container for a stage: the part of ours with `head` and `extra`
@@ -1093,6 +1155,48 @@ impl Graphics {
         }
     }
 
+    /// (mopsbb4) The container for the mesh program of an NGG packet, with room
+    /// for its two pieces: the vertex program's outputs (parameters, the
+    /// position, clip distances), no inputs; its group from `m`.
+    pub fn mesh(&self, m: &MeshRegs, code: usize, metadata: usize) -> Result<Draft, Refusal> {
+        sizes(code, metadata, GRAPHICS_METADATA.1)?;
+        let mut outputs: Vec<Row> = (0..self.params).map(|p| self.param(p)).collect();
+        outputs.push(self.position());
+        for v in 0..u32::from(self.clips).div_ceil(4) {
+            let left = u32::from(self.clips) - 4 * v;
+            outputs.push(Row {
+                name: "SV_ClipDistance",
+                index: v,
+                system: 2,
+                component: 3,
+                register: self.params + 1 + v,
+                mask: ((1u32 << left.min(4)) - 1) as u8,
+            });
+        }
+        // A lane a vertex and a primitive: the group is the larger of the two,
+        // in whole waves of 64 (the code's own lane numbers are wave64's).
+        let threads = m.max_vertices.max(m.max_primitives).next_multiple_of(64);
+        if threads > 128 {
+            return Err("an NGG group of more than 128 lanes (the host's mesh limit)");
+        }
+        let head = Head {
+            stage: MESH,
+            flags: 0,
+            vgprs: vgprs(m.rsrc1, false),
+            user_sgprs: m.rsrc2 >> 1 & 0x1f,
+            words: [
+                self.params,
+                ((1u32 << self.clips) - 1)
+                    | if self.clips > 0 { CL_CCDIST0_VEC } else { 0 }
+                    | if self.clips > 4 { CL_CCDIST1_VEC } else { 0 },
+                threads,
+                m.max_vertices | m.max_primitives << 16,
+                m.prim_type,
+            ],
+        };
+        Ok(draft(&head, &[], code, metadata, Some([&[], &outputs[..]])))
+    }
+
     /// The container for the vertex program, with room for its two pieces.
     pub fn vertex(&self, code: usize, metadata: usize) -> Result<Draft, Refusal> {
         sizes(code, metadata, GRAPHICS_METADATA.1)?;
@@ -1380,7 +1484,7 @@ pub(crate) fn program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
 pub fn place_heap(native: &mut NativeProgram, p: &crate::ir::Program) -> bool {
     use crate::ir::Reg;
     let made = native.layout.iter().any(|q| {
-        matches!(q.root, RootType::Other(c) if c == COMPUTE_PIECES || c == PIXEL_PIECES || c == VERTEX_BUFFERS)
+        matches!(q.root, RootType::Other(c) if c == COMPUTE_PIECES || c == PIXEL_PIECES || c == VERTEX_BUFFERS || c == MESH_PIECES)
     });
     let heap = native
         .layout
@@ -1393,7 +1497,9 @@ pub fn place_heap(native: &mut NativeProgram, p: &crate::ir::Program) -> bool {
         return false;
     }
     let last = native.layout[heap].user_data;
-    let read = |n: u8| p.inputs.iter().any(|&(r, _)| r == Reg::S(n));
+    // (mopsbb4) the SGPR a user-data index lands in: s8 on for a mesh program
+    let stage = native.stage;
+    let read = |n: u8| p.inputs.iter().any(|&(r, _)| r == Reg::S(stage.user_sgpr(n)));
     // (a vertex program's first three SGPRs are the system's)
     let floor = if native.stage == HwStage::Vs { 4 } else { 1 };
     if last < floor || read(last) || !read(last - 1) {
@@ -1439,7 +1545,7 @@ fn read(part: &[u8]) -> Result<(NativeProgram, &[u8]), ShaderError> {
     let (extra, code, meta) = (take(0x20)?, take(0x24)?, take(0x28)?);
     let (tag, records_at, uncounted) = match stage {
         COMPUTE => COMPUTE_METADATA,
-        VERTEX | PIXEL => GRAPHICS_METADATA,
+        VERTEX | PIXEL | MESH => GRAPHICS_METADATA,
         _ => return Err(Malformed("a part made from pieces of an unknown stage")),
     };
     if vgprs > 256 || user_sgprs > 32 {
@@ -1471,7 +1577,11 @@ fn read(part: &[u8]) -> Result<(NativeProgram, &[u8]), ShaderError> {
         strides: true,
     };
     let mut r = native::records(recs, rules)?;
-    if r.heap_view && heap_views_on() {
+    // (mopsbb4) A mesh program from pieces loads descriptors from the heap at
+    // its last user SGPR (bindless textures by an index out of a constant
+    // buffer) with no record that says so: its heap is placed as one that
+    // a record names would be.
+    if (r.heap_view || stage == MESH) && heap_views_on() {
         // A view from the resource heap, whose base no record places: the
         // console's own containers put it at the last user SGPR, or the one
         // before it when the sampler heap follows. A program that has one but
@@ -1521,6 +1631,41 @@ fn read(part: &[u8]) -> Result<(NativeProgram, &[u8]), ShaderError> {
     }
     native::size_constants(&mut r.layout, user_sgprs)?;
     let io = match stage {
+        MESH => {
+            // As a pixel program's entry: it owns no user SGPR and marks the
+            // program as made from pieces.
+            r.layout.push(RootParam {
+                root: RootType::Other(MESH_PIECES),
+                table_offset_dwords: 0,
+                sgprs: 0,
+                base_register: 0,
+                user_data: 0,
+                slot: u8::MAX,
+            });
+            if words[0] > 32 {
+                return Err(Malformed("a mesh part with implausible outputs"));
+            }
+            StageIo::Ms(MeshIo {
+                outputs: (0..words[0] as u8)
+                    .map(|n| VsOutput {
+                        usage: Usage::Generic,
+                        row: n,
+                        param: n,
+                        fp16: false,
+                        pack2: false,
+                    })
+                    .collect(),
+                clip_cntl: words[1],
+                threads: words[2],
+                max_vertices: words[3] & 0xffff,
+                max_primitives: words[3] >> 16,
+                topology: words[4] as u8,
+                // shortcut: the pieces say nothing of the group's LDS; the
+                // code seen keeps a few words a lane there. 8 KiB stays inside
+                // the host's 28 KiB of group memory for a mesh program.
+                lds_bytes: 8192,
+            })
+        }
         COMPUTE => {
             // Like a pixel program's entry below: it owns no user SGPR and
             // only says the program was made from pieces, which is what
@@ -1652,6 +1797,7 @@ fn read(part: &[u8]) -> Result<(NativeProgram, &[u8]), ShaderError> {
         stage: match stage {
             COMPUTE => HwStage::Cs,
             VERTEX => HwStage::Vs,
+            MESH => HwStage::Ms,
             _ => HwStage::Ps,
         },
         wave64,
