@@ -307,7 +307,29 @@ pub(crate) fn compute(
     let d: ComputeDesc = described(desc, size_of::<ComputeDesc>())
         .ok_or("a description that is not there to read")?;
     rooted(d.root)?;
-    let container = compute_container(&d)?;
+    // (mopsbb4) the title's own container of the program, as for mesh
+    // pipelines: its hash is the 0x43 record that ends the metadata piece,
+    // read before anything of the pieces is judged
+    let stock = stock_asked().then(|| program_of_metadata(d.metadata)).flatten().and_then(|p| super::known::stock_container(&p));
+    let container = if let Some(stock) = stock {
+        let used = STOCK_COMPUTE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if used.is_power_of_two() {
+            tracing::info!(used, "(mopsbb4) compute pipelines from pieces made of the title's own containers");
+        }
+        stock
+    } else {
+        let c = compute_container(&d)?;
+        // (mopsbb4, `VICTORY_PIECES_DUMP`) the first 64 for matching outside
+        if let Some(dir) = std::env::var_os("VICTORY_PIECES_DUMP") {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+                let dir = std::path::PathBuf::from(dir);
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::fs::write(dir.join(format!("compute-{}.vpcs", blake3::hash(&c).to_hex())), &c);
+            }
+        }
+        c
+    };
     refuse_untranslated(std::iter::once(container.as_slice()))?;
     let shader = shader_of("compute", Cow::Owned(container));
     refuse_failed(std::slice::from_ref(&shader))?;
@@ -523,10 +545,23 @@ fn stock_asked() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIECES_STOCK").is_none_or(|v| v != "0"))
 }
 
+/// (mopsbb4) The program hash in the 0x43 record that ends a metadata piece in
+/// title memory (`pieces::program_of_pieces` reads the same of a container).
+fn program_of_metadata(metadata: Pair) -> Option<pieces::ProgramHash> {
+    const RECORD: u64 = 32;
+    if metadata.len < RECORD || metadata.len > pieces::MAX_METADATA as u64 {
+        return None;
+    }
+    let mut last = [0u8; RECORD as usize];
+    read(Pair { address: metadata.address + metadata.len - RECORD, len: RECORD }, &mut last).ok()?;
+    (last[0] == 0x43).then(|| last[4..20].try_into().ok()).flatten()
+}
+
 /// (mopsbb4) Mesh pipelines made of the title's own containers, and those whose
 /// containers the book did not have.
 static STOCK_USED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static STOCK_MISSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static STOCK_COMPUTE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// (mopsbb4) [`graphics_parts`] for an NGG mesh program in the first extra slot.
 fn mesh_parts(d: &GraphicsDesc) -> Result<(Vec<(&'static str, Vec<u8>)>, GraphicsState), Refusal> {
