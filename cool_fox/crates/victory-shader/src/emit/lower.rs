@@ -1608,6 +1608,10 @@ impl<'a> Lower<'a> {
         };
         let mut no_barrier = HashSet::new();
         if let StageIo::Ms(ms) = &x.native.io {
+            // (mopsbb4) A mesh program from pieces runs its first steps in one
+            // lane (`s_mov_b64 exec, 1`): each lane tests its own bit by its
+            // console lane (`lane_bit`).
+            console_lanes |= from_pieces(x.native) && lane_constant_masks(x.st);
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
@@ -4359,6 +4363,12 @@ impl<'a> Lower<'a> {
         self.s.flags |= flags::WAVE_OPS;
         let lane = if self.exchange.is_some() {
             self.console_lane()
+        } else if self.s.mesh.is_some() {
+            // (mopsbb4) a mesh program: its console lane is its thread of the
+            // group within a console wave (threads 0-63, 64-127 in wave64)
+            let f = self.mesh_thread();
+            let w = self.s.m.i32(self.wave() - 1);
+            self.s.m.bin(at, Bin::And, f, w)
         } else {
             self.s.op(at, "waveGetLaneIndex", Attr::ReadOnly, self.s.t.i32, 111, &[])
         };
@@ -6015,6 +6025,24 @@ impl<'a> Lower<'a> {
                 let m = self.s.m.bin(c, Bin::Sub, m, one);
                 (self.s.m.bin(c, Bin::Shl, m, b), None)
             }
+            // (mopsbb4) Two 16-bit halves into one dword: the low (l) or high
+            // (h) half of each source, the first source's in the low half.
+            "s_pack_ll_b32_b16" | "s_pack_lh_b32_b16" | "s_pack_hh_b32_b16" => {
+                let (a, b) = (src32(self, 0)?, src32(self, 1)?);
+                let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xffff));
+                let high = self.s.m.i32(0xffff_0000);
+                let a = if name == "s_pack_hh_b32_b16" {
+                    self.s.m.bin(c, Bin::LShr, a, k16)
+                } else {
+                    self.s.m.bin(c, Bin::And, a, low)
+                };
+                let b = if name == "s_pack_ll_b32_b16" {
+                    self.s.m.bin(c, Bin::Shl, b, k16)
+                } else {
+                    self.s.m.bin(c, Bin::And, b, high)
+                };
+                (self.s.m.bin(c, Bin::Or, a, b), None)
+            }
             _ => return Err(name),
         };
         self.set(lo, Val::I32(r));
@@ -6029,6 +6057,9 @@ impl<'a> Lower<'a> {
                         | "s_brev_b32"
                         | "s_mul_i32"
                         | "s_mulk_i32"
+                        | "s_pack_ll_b32_b16"
+                        | "s_pack_lh_b32_b16"
+                        | "s_pack_hh_b32_b16"
                 ) =>
                 {
                     return Ok(());

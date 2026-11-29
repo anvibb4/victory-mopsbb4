@@ -487,7 +487,7 @@ fn translate(
     let Ok(container) = Container::parse(&bytes) else {
         return t.fail("no DXIL part (SM5 or older)".into(), example);
     };
-    let Some(dxil) = container.part(FourCC::DXIL).or(container.part(FourCC::ACCC)).map(|p| p.data) else {
+    let Some(dxil) = container.native_part().map(|p| p.data) else {
         return t.fail("no DXIL part (SM5 or older)".into(), example);
     };
     // `~`: the hash of the code alone; containers that differ only around
@@ -553,7 +553,16 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
                 // failure is listed after the resources' and I/O's.
                 let structured = structure::structure(&program);
                 let lanes = structured.as_ref().ok();
-                let res = match resource::track(&program, &p.layout, p.stage, lanes) {
+                // (mopsbb4) as the translation does: a program from pieces that
+                // does not trace may have its heap one SGPR lower
+                let mut moved = p.clone();
+                let tracked = match resource::track(&program, &p.layout, p.stage, lanes) {
+                    Err(e) if victory_shader::pieces::place_heap(&mut moved, &program) => {
+                        resource::track(&program, &moved.layout, p.stage, lanes).map_err(|_| e)
+                    }
+                    other => other,
+                };
+                let res = match tracked {
                     Ok(r) => {
                         tally_resources(&p, &r, t);
                         Some(r)

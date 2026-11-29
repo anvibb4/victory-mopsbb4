@@ -290,7 +290,17 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                     && i.name() != "v_readfirstlane_b32"
                     && (i.write(Reg::V(5)).is_none() || operand_reads(p, i).contains(&Reg::V(5)))
             });
-            if let Some(i) = per_lane {
+            // (mopsbb4) A mesh program made from pieces shifts the group input in
+            // the one lane its EXEC holds (`s_mov_b64 exec, 1`, then
+            // `v_lshrrev_b32 v5, 7, v5`): the host gives every lane the group's
+            // value, so the read per lane reads that value.
+            let from_pieces = native
+                .layout
+                .iter()
+                .any(|q| q.root == crate::native::RootType::Other(crate::native::MESH_PIECES));
+            if let Some(i) = per_lane
+                && !from_pieces
+            {
                 return Err(unsupported(
                     i.machine.offset,
                     "the mesh group input read per lane",
