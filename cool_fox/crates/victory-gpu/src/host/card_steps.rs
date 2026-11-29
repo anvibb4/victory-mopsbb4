@@ -110,8 +110,12 @@ const BEHIND_PLACED: &str = "a copy at its place in a list writes what it reads,
 /// may do this way (each place read once, however many fills take it).
 const BETWEEN: u64 = 4 << 20;
 
-/// The most steps of a submission done this way.
-const MOST: usize = 12288;
+/// The most steps of a submission done this way (`VICTORY_CARD_STEPS_MOST`,
+/// 12288; LinkoArts: 65536, heavy views stopped waiting 30-40 ms a frame).
+fn most() -> usize {
+    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| std::env::var("VICTORY_CARD_STEPS_MOST").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(12288))
+}
 
 /// How a fill's bytes get where its list reads them, if the card brings
 /// them.
@@ -292,7 +296,7 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         if writes.iter().any(|w| w.0 < w.1) {
             join_ranges(&mut written, writes);
         }
-        if taken.iter().filter(|t| **t).count() > MOST {
+        if taken.iter().filter(|t| **t).count() > most() {
             return Err("too many steps depend on it");
         }
         for (i, d) in does.iter().enumerate() {
