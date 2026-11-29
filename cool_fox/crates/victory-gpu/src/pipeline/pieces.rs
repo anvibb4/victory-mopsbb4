@@ -516,6 +516,18 @@ fn mesh_asked() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIECES_MESH").is_some_and(|v| v == "1"))
 }
 
+/// (mopsbb4) `VICTORY_PIECES_STOCK=0` keeps the containers made from pieces for
+/// mesh pipelines; else the title's own ones are taken where the book has them.
+fn stock_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIECES_STOCK").is_none_or(|v| v != "0"))
+}
+
+/// (mopsbb4) Mesh pipelines made of the title's own containers, and those whose
+/// containers the book did not have.
+static STOCK_USED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static STOCK_MISSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// (mopsbb4) [`graphics_parts`] for an NGG mesh program in the first extra slot.
 fn mesh_parts(d: &GraphicsDesc) -> Result<(Vec<(&'static str, Vec<u8>)>, GraphicsState), Refusal> {
     let pixel = [d.pixel_code, d.pixel_metadata];
@@ -539,6 +551,36 @@ fn mesh_parts(d: &GraphicsDesc) -> Result<(Vec<(&'static str, Vec<u8>)>, Graphic
     if has_pixel {
         let draft = g.pixel(len(d.pixel_code, pieces::MAX_CODE)?, len(d.pixel_metadata, pieces::MAX_METADATA)?)?;
         stages.push(("pixel", filled(draft, d.pixel_code, d.pixel_metadata)?));
+    }
+    // (mopsbb4, `VICTORY_PIECES_STOCK`, on with the mesh switch) Every program
+    // made from pieces has the title's own container of it in the book of
+    // earlier runs, keyed by the program hash both carry: whole, with the
+    // signatures, PSV0 and the mesh program's group in it. Those are taken
+    // instead of the containers made here, the pixel stage's too (its inputs
+    // must be the mesh stage's outputs), when all are there.
+    if stock_asked() {
+        let stock: Option<Vec<Vec<u8>>> = stages
+            .iter()
+            .map(|(_, bytes)| pieces::program_of_pieces(bytes).and_then(|p| super::known::stock_container(&p)))
+            .collect();
+        match stock {
+            Some(stock) => {
+                for ((_, bytes), s) in stages.iter_mut().zip(stock) {
+                    *bytes = s;
+                }
+                let used = STOCK_USED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if used.is_power_of_two() {
+                    tracing::info!(
+                        used,
+                        missed = STOCK_MISSED.load(std::sync::atomic::Ordering::Relaxed),
+                        "(mopsbb4) mesh pipelines from pieces made of the title's own containers"
+                    );
+                }
+            }
+            None => {
+                STOCK_MISSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
     }
     Ok((stages, host))
 }

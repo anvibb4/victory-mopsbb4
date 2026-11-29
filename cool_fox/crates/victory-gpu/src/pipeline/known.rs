@@ -146,6 +146,46 @@ fn flush() {
     tracing::info!(pipelines = added, "title pipelines written down");
 }
 
+/// (mopsbb4) The title's own container of program `program` (its `HASH`
+/// part, `victory_shader::pieces::program_of_stock`), out of the book of
+/// earlier runs: the stock form of a program the title also passes as loose
+/// pieces. The book is walked once, on the first ask, into an index of places
+/// (some 19,000 entries); each ask reads one container.
+pub(super) fn stock_container(program: &victory_shader::pieces::ProgramHash) -> Option<Vec<u8>> {
+    type Index = (PathBuf, HashMap<victory_shader::pieces::ProgramHash, (u64, u32)>);
+    static INDEX: OnceLock<Option<Index>> = OnceLock::new();
+    let (path, index) = INDEX
+        .get_or_init(|| {
+            let dir = super::library::folder()?;
+            let path = dir.join(SHADERS);
+            let started = std::time::Instant::now();
+            let mut index = HashMap::new();
+            let mut file = std::fs::File::open(&path).ok()?;
+            let mut buf = Vec::new();
+            walk_shaders(&dir, |_, _, at, size| {
+                buf.resize(size as usize, 0);
+                if file.seek(SeekFrom::Start(at)).is_ok() && file.read_exact(&mut buf).is_ok()
+                    && let Some(p) = victory_shader::pieces::program_of_stock(&buf)
+                {
+                    index.entry(p).or_insert((at, size));
+                }
+            });
+            tracing::info!(
+                programs = index.len(),
+                ms = started.elapsed().as_millis() as u64,
+                "(mopsbb4) the book's stock containers indexed by program"
+            );
+            Some((path, index))
+        })
+        .as_ref()?;
+    let &(at, size) = index.get(program)?;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = vec![0; size as usize];
+    file.seek(SeekFrom::Start(at)).ok()?;
+    file.read_exact(&mut buf).ok()?;
+    Some(buf)
+}
+
 /// Calls `f` with each container's stage, hash, place and length; where the
 /// last whole one ends.
 fn walk_shaders(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)) -> u64 {
