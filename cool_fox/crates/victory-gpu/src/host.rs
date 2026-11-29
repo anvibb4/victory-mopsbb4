@@ -482,7 +482,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
     // (Those the title made and the host has not begun get the next numbers.)
     let queued = crate::queue::queued();
     let started = STARTED.load(Ordering::Acquire) + queued;
-    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+    if lag_now() == 0 && started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
         return;
@@ -498,7 +498,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
 pub(crate) fn retire_resource(object: ID3D12Resource) {
     let queued = crate::queue::queued();
     let started = STARTED.load(Ordering::Acquire) + queued;
-    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+    if lag_now() == 0 && started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
         return;
@@ -521,11 +521,43 @@ fn bury_lag() -> u64 {
     })
 }
 
+/// (From VIctory-LITE v5.2) [`bury_lag`], but none while OS commit or WDDM
+/// shared GPU memory is critical (`residency::critical_commit`): on 16 GB of
+/// RAM the shared budget is 8 GB, and retired buffers held two frames longer
+/// were what ran it out after scene cuts (0x8007000E).
+fn lag_now() -> u64 {
+    if crate::residency::critical_commit() { 0 } else { bury_lag() }
+}
+
+/// (From VIctory-LITE v5.2) Out of memory somewhere: everything retired that
+/// the card is done with goes now, spare chunks are trimmed and idle copies
+/// let go, at most every 250 ms (`sweep` itself runs once a second, so a
+/// retry right after one found nothing new).
+fn emergency_reclaim() {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = now_ms();
+    let last = LAST.load(Ordering::Relaxed);
+    if now < last + 250 || LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let done: Vec<(u64, Retired)> = {
+        let finished = FINISHED.load(Ordering::Acquire);
+        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
+        retired.drain(..n).collect()
+    };
+    drop(done);
+    trim_spare_chunks();
+    crate::pool::room(host().and_then(|h| h.video_memory()));
+    crate::shadow::let_go_idle();
+    crate::texture::let_go_idle();
+}
+
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
 /// numbers come in order, but for threads that overtake each other: one of
 /// those is dropped a little later than it could be.
 fn bury(finished: u64) {
-    let finished = finished.saturating_sub(bury_lag());
+    let finished = finished.saturating_sub(lag_now());
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
@@ -4222,6 +4254,7 @@ impl Host {
         // free idle preludes and host lists and try once more, instead of
         // ending the run ("no host list for a state prelude" in the city).
         if matches!(&made, Err(e) if e.code() == E_OUTOFMEMORY) {
+            emergency_reclaim();
             sweep();
             made = make();
         }
@@ -6474,6 +6507,7 @@ impl HostList {
                 // lists (they hold ~5+ MB each) and retry once. The first
                 // close may have raced with an allocation the pressure
                 // release now frees.
+                emergency_reclaim();
                 sweep();
                 if let Err(e) = unsafe { self.list.Close() } {
                     fail(format_args!(
