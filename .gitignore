@@ -71,3 +71,6 @@ cool_fox/victory.toml
 *.swp
 Thumbs.db
 .DS_Store
+
+# Diagnostics build
+cool_fox/target-diag/

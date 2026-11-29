@@ -1,6 +1,6 @@
 # WASDeKeys/victory-low-end-pc launcher — measured-best profile for an 8 GB laptop.
 # Uses the vendored cool_fox diagnostics build and scripts\run.cmd.
-param([string]$Game = 'C:\Users\vedan\Downloads\GTA6.v1.0.2.1-\game_scarlett_master.exe')
+param([string]$Game = 'D:\Games\MyDump\game_scarlett_master.exe')
 
 $repo = $PSScriptRoot
 $exe = Join-Path $repo 'cool_fox\target\x86_64-pc-windows-msvc\release\victory.exe'

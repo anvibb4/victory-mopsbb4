@@ -7,7 +7,7 @@ param(
 
 $repo = $PSScriptRoot
 $exe = Join-Path $repo 'cool_fox\target\x86_64-pc-windows-msvc\release\victory.exe'
-$game = 'C:\Users\vedan\Downloads\GTA6.v1.0.2.1-\game_scarlett_master.exe'
+$game = 'D:\Games\MyDump\game_scarlett_master.exe'
 $gameDir = Split-Path $game
 $status = Join-Path $repo 'timed-status.txt'
 $warmLog = Join-Path $repo 'timed-prewarm.log'
