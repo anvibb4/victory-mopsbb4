@@ -19129,10 +19129,26 @@ impl Meter {
         }
         let Some(caption) = &self.caption else { return };
         // With frame generation showing more frames than are rendered, both rates.
-        let text = match crate::streamline::shown_per_frame() {
-            1 => format!(" | Darner {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame"),
-            per => format!(" | Darner {fps:.0} fps (frame gen {:.0} fps) {ms:.1} ms/frame {draws:.0} draws/frame", fps * f64::from(per)),
+        // (mops) The build's name, the process's RAM and the time since the first frame, as the
+        // mopsbb4 builds showed them.
+        static UP: OnceLock<Instant> = OnceLock::new();
+        let up = UP.get_or_init(Instant::now).elapsed().as_secs();
+        let ram_gb = {
+            use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+            let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+            // SAFETY: our own process and a sized structure.
+            unsafe { K32GetProcessMemoryInfo(windows_sys::Win32::System::Threading::GetCurrentProcess(), &mut c, c.cb) };
+            c.WorkingSetSize as f64 / (1u64 << 30) as f64
         };
+        let rates = match crate::streamline::shown_per_frame() {
+            1 => format!("{fps:.0} fps"),
+            per => format!("{fps:.0} fps (frame gen {:.0} fps)", fps * f64::from(per)),
+        };
+        let text = format!(
+            " | mopsbb4 | Darner {rates} {ms:.1} ms/frame | {draws:.0} draws/frame | ram {ram_gb:.1} GB | up {}:{:02}",
+            up / 60,
+            up % 60
+        );
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,

@@ -22,6 +22,7 @@ run-to-run noise is about ±5 %).
 | Keep 256 command allocators for reuse (default 32 under 24 GB RAM) | `DARNER_PRELUDES_KEPT=256` (env only) | submitting thread 53 → 39-43 ms a frame |
 | Card copies and sending on a second thread | `DARNER_SUBMIT_SPLIT=2` (env only) | about 9 ms a frame off the submitting thread |
 | FSR 3 frame-generation pacing may sleep instead of spinning | `DARNER_FSR_PACING=1` / `2` (off) | about +5 % with 1, but one of two runs lost the device; 2 shows no clear gain. Left off |
+| Window title: `mopsbb4 | Darner <fps> (frame gen fps) <ms/frame> | <draws> | ram <GB> | up <m:ss>` | always on | as the mopsbb4 builds |
 | Keyboard/mouse/pad tape from the world's first frame, for repeatable runs | `DARNER_MNK_RECORD` / `DARNER_MNK_REPLAY` | tooling |
 | `DARNER_KEEP_RAM_GB` also applies to `darner run` | — | — |
 
