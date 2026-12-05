@@ -23,6 +23,7 @@ run-to-run noise is about ±5 %).
 | Card copies and sending on a second thread | `DARNER_SUBMIT_SPLIT=2` (env only) | about 9 ms a frame off the submitting thread |
 | FSR 3 frame-generation pacing may sleep instead of spinning | `DARNER_FSR_PACING=1` / `2` (off) | about +5 % with 1, but one of two runs lost the device; 2 shows no clear gain. Left off |
 | Window title: `mopsbb4 | Darner <fps> (frame gen fps) <ms/frame> | <draws> | ram <GB> | up <m:ss>` | always on | as the mopsbb4 builds |
+| Upstream shader fix (cafe, 6f070e3): RDNA_FLOAT's host-neutral legacy products on every card, ported alone | always on | card time per frame 34-41 → ~32 ms in the city; frame time unchanged here (the CPU holds the frame) |
 | Keyboard/mouse/pad tape from the world's first frame, for repeatable runs | `DARNER_MNK_RECORD` / `DARNER_MNK_REPLAY` | tooling |
 | `DARNER_KEEP_RAM_GB` also applies to `darner run` | — | — |
 
