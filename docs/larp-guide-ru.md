@@ -115,7 +115,7 @@ set "LARP_DS_TRIGGERS=1"
 
 ---
 
-## Для продвинутых: собрать самому (как сделал я)
+## Сложным путем
 
 Так ты точно знаешь, что внутри exe. Нужны Rust (stable), Visual Studio 2022 Build Tools (C++) и Windows SDK.
 
