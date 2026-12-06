@@ -10,6 +10,16 @@ A personal build of **Darner**, an emulator that runs Xbox Series X|S games on W
 This build targets a mid-range PC: **i5-12400F, 16 GB DDR4, RTX 2080 Ti 11 GB, Windows 11**.
 Base: Darner `4db98e0` (2026-12-02) plus the commits below.
 
+## Easier and faster now: larp (guide in Russian)
+
+On this PC the play build is now **larp** (gamingwithhomie/larp, another open VIctory fork):
+20-24 real frames a second in the city, few freezes, and its own frame generation at 3x with
+the fewest artifacts we have seen. Step-by-step guide (in Russian): what to download, our
+settings for a DualShock and frame generation, avoiding crashes, and playing on a Steam Deck
+through Sunshine + Moonlight: **[docs/larp-guide-ru.md](docs/larp-guide-ru.md)**.
+
+**Гайд на русском: как поставить larp и настроить как у нас — [docs/larp-guide-ru.md](docs/larp-guide-ru.md).**
+
 ## What this build adds
 
 Measured on a scripted city run (same save copy, same route, 4-6 minutes, frame medians;
